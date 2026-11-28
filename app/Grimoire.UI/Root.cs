@@ -216,6 +216,7 @@ namespace Grimoire.UI
             Instance = this;
             clientSessions = new ClientSessionManager(GetConfiguredMaximumDesktopClients(), true);
             clientSessions.ActiveSessionChanged += ClientSessions_ActiveSessionChanged;
+            InitializeAutoAttackBar();
             InitializeMultiClientWorkspace();
             InitializeHome();
             InitializeModernShellFeature();

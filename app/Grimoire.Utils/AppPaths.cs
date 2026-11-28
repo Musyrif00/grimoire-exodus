@@ -23,6 +23,8 @@ namespace Grimoire.Utils
 
         public static string HotkeysFile => GetUserFile("hotkeys.json");
 
+        public static string AutoAttackFile => GetUserFile("autoattack.json");
+
         /// <summary>
         /// User-managed GBots. Kept under Documents so they remain easy to
         /// find and survive application updates or reinstalls.

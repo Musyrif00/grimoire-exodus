@@ -322,6 +322,7 @@
     <Compile Include="Grimoire.Botting.Commands\ItemType.cs" />
     <Compile Include="Grimoire.Botting\Bot.cs" />
     <Compile Include="Grimoire.Botting\BotJson.cs" />
+    <Compile Include="Grimoire.Botting\AutoAttack.cs" />
     <Compile Include="Grimoire.Botting\BotUtilities.cs" />
     <Compile Include="Grimoire.Botting\BotDocumentState.cs" />
     <Compile Include="Grimoire.Botting\ClientOptionState.cs" />
@@ -533,6 +534,9 @@
       <DependentUpon>Root.cs</DependentUpon>
     </Compile>
     <Compile Include="Grimoire.UI\Root.ModernShell.cs">
+      <DependentUpon>Root.cs</DependentUpon>
+    </Compile>
+    <Compile Include="Grimoire.UI\Root.AutoAttack.cs">
       <DependentUpon>Root.cs</DependentUpon>
     </Compile>
     <Compile Include="Grimoire.UI.Modern\IModernUiApplication.cs" />
