@@ -26,6 +26,18 @@ namespace Grimoire.Clients
             return RewriteModified(modified);
         }
 
+        /// <summary>
+        /// Same rewrite without UI or session side effects, for callers off
+        /// the UI thread. <paramref name="applyLoginState"/> is written to the
+        /// caller's variable before the socket-slot rewrite runs, so a caller
+        /// can still apply it if that rewrite throws, as the inline form does.
+        /// </summary>
+        public string Rewrite(string response, out Action applyLoginState)
+        {
+            string modified = Flash.ModifyServerList(response ?? string.Empty, out applyLoginState);
+            return RewriteModified(modified);
+        }
+
         internal string RewriteModified(string modified)
         {
             if (string.IsNullOrWhiteSpace(modified)

@@ -11,6 +11,8 @@ using System.Threading.Tasks;
 
 namespace Grimoire.Clients
 {
+    internal delegate bool RuffleSynchronousCallHandler(string name, string argumentsJson, out string value);
+
     /// <summary>
     /// Per-client, loopback-only origin for Ruffle, AQW assets, and raw-socket
     /// WebSocket tunnels. It intentionally exposes no general-purpose proxy.
@@ -21,7 +23,15 @@ namespace Grimoire.Clients
         private const int MaximumRequestBodyBytes = 8 * 1024 * 1024;
         private const int MaximumUpstreamResponseBytes = 64 * 1024 * 1024;
         private const int MaximumWebSocketMessageBytes = 4 * 1024 * 1024;
+        // Matches RuffleFlashBridge.MaximumBridgeMessageCharacters; the page
+        // enforces the same cap before it sends.
+        internal const int MaximumBridgeMessageBytes = 4 * 1024 * 1024;
+        private const int MaximumBridgeFunctionCharacters = 128;
+        private const int BridgeSendTimeoutMilliseconds = 5000;
+        private const string BridgeRoute = "bridge";
+        private const string BridgeSyncRoutePrefix = "bridge-sync/";
         private static readonly Uri OfficialGameBase = new Uri("https://game.aq.com/game/");
+        private static readonly UTF8Encoding StrictUtf8 = new UTF8Encoding(false, true);
 
         private readonly TcpListener listener;
         private readonly CancellationTokenSource cancellation = new CancellationTokenSource();
@@ -33,7 +43,10 @@ namespace Grimoire.Clients
         private readonly byte[] swf;
         private readonly byte[] index;
         private readonly RuffleServerMap serverMap;
-        private bool disposed;
+        private readonly object bridgeSync = new object();
+        private BridgeConnection bridgeConnection;
+        private bool bridgeReserved;
+        private volatile bool disposed;
 
         public RuffleLocalHost(string runtimeDirectory, byte[] swf, string indexHtml, RuffleServerMap serverMap)
             : this(runtimeDirectory, swf, indexHtml, serverMap, 0)
@@ -91,6 +104,86 @@ namespace Grimoire.Clients
 
         public string BaseUrl => "http://127.0.0.1:" + Port.ToString(CultureInfo.InvariantCulture)
             + "/" + Token + "/";
+
+        private string Origin => "http://127.0.0.1:" + Port.ToString(CultureInfo.InvariantCulture);
+
+        /// <summary>
+        /// Raised on a background thread after the page's bridge socket
+        /// completes its handshake. Messages are only raised after this.
+        /// </summary>
+        public event Action BridgeConnected;
+
+        /// <summary>
+        /// Raised on the connection's background reader, one complete text
+        /// message at a time and in arrival order.
+        /// </summary>
+        public event Action<string> BridgeMessageReceived;
+
+        /// <summary>
+        /// Raised on a background thread once a connected bridge socket has
+        /// closed for any reason.
+        /// </summary>
+        public event Action BridgeClosed;
+
+        /// <summary>
+        /// Answers return-bearing ActionScript host calls that the page sends
+        /// as synchronous XHR. It runs on a local-host server thread and must
+        /// not wait for the UI thread. Returning false rejects the name.
+        /// </summary>
+        internal RuffleSynchronousCallHandler SynchronousCallHandler { get; set; }
+
+        public bool IsBridgeConnected
+        {
+            get
+            {
+                lock (bridgeSync)
+                    return bridgeConnection != null;
+            }
+        }
+
+        /// <summary>
+        /// Sends one text message to the page. Thread-safe; every frame is
+        /// written under the connection's single write lock. A failed write
+        /// closes the connection.
+        /// </summary>
+        public void SendBridgeMessage(string text)
+        {
+            if (text == null)
+                throw new ArgumentNullException(nameof(text));
+            BridgeConnection connection;
+            lock (bridgeSync)
+                connection = bridgeConnection;
+            if (connection == null)
+                throw new InvalidOperationException("The Ruffle bridge is not connected.");
+
+            // Lenient on output: a lone surrogate in a game argument becomes
+            // U+FFFD instead of failing the call, and the frame stays valid
+            // UTF-8 for the browser. Inbound text is decoded strictly.
+            byte[] payload = Encoding.UTF8.GetBytes(text);
+            if (payload.Length > MaximumBridgeMessageBytes)
+                throw new InvalidOperationException("The Ruffle bridge message exceeded the safety limit.");
+            try
+            {
+                connection.Send(1, payload);
+            }
+            catch (Exception exception) when (
+                exception is IOException
+                || exception is ObjectDisposedException
+                || exception is SocketException
+                || exception is InvalidOperationException)
+            {
+                connection.Abort();
+                throw new IOException("The Ruffle bridge connection failed.", exception);
+            }
+        }
+
+        public void CloseBridgeConnection()
+        {
+            BridgeConnection connection;
+            lock (bridgeSync)
+                connection = bridgeConnection;
+            connection?.Abort();
+        }
 
         private async Task AcceptLoopAsync()
         {
@@ -166,6 +259,16 @@ namespace Grimoire.Clients
                 || routePath.StartsWith("socket/", StringComparison.OrdinalIgnoreCase))
             {
                 await HandleWebSocketAsync(stream, request, routePath).ConfigureAwait(false);
+                return;
+            }
+            if (string.Equals(routePath, BridgeRoute, StringComparison.Ordinal))
+            {
+                await HandleBridgeWebSocketAsync(client, stream, request, route).ConfigureAwait(false);
+                return;
+            }
+            if (routePath.StartsWith(BridgeSyncRoutePrefix, StringComparison.Ordinal))
+            {
+                await HandleBridgeSyncRequestAsync(stream, request, route).ConfigureAwait(false);
                 return;
             }
 
@@ -388,6 +491,248 @@ namespace Grimoire.Clients
             }
         }
 
+        // The page's call channel. Exactly one connection may be active; the
+        // page owns it and both the standalone and shared-frame modes use it.
+        private async Task HandleBridgeWebSocketAsync(
+            TcpClient client,
+            NetworkStream browser,
+            HttpRequest request,
+            string route)
+        {
+            if (!string.Equals(route, BridgeRoute, StringComparison.Ordinal)
+                || !string.Equals(request.Method, "GET", StringComparison.OrdinalIgnoreCase)
+                || !request.Headers.TryGetValue("Upgrade", out string upgrade)
+                || !string.Equals(upgrade, "websocket", StringComparison.OrdinalIgnoreCase)
+                || !request.Headers.TryGetValue("Connection", out string connectionHeader)
+                || !HeaderContainsToken(connectionHeader, "Upgrade")
+                || !request.Headers.TryGetValue("Sec-WebSocket-Key", out string key)
+                || !IsValidWebSocketKey(key)
+                || !request.Headers.TryGetValue("Sec-WebSocket-Version", out string version)
+                || !string.Equals(version.Trim(), "13", StringComparison.Ordinal)
+                || !IsTrustedOrigin(request))
+            {
+                await WriteResponseAsync(browser, 404, "Not Found", "text/plain", Array.Empty<byte>(), null).ConfigureAwait(false);
+                return;
+            }
+
+            bool rejected;
+            lock (bridgeSync)
+            {
+                rejected = disposed || bridgeReserved;
+                if (!rejected)
+                    bridgeReserved = true;
+            }
+            if (rejected)
+            {
+                await WriteResponseAsync(browser, 409, "Conflict", "text/plain", Array.Empty<byte>(), null).ConfigureAwait(false);
+                return;
+            }
+
+            BridgeConnection connection = null;
+            bool connected = false;
+            try
+            {
+                // A page that stops reading must not hold a writer forever.
+                client.SendTimeout = BridgeSendTimeoutMilliseconds;
+                byte[] handshake = Encoding.ASCII.GetBytes(
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    + "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                    + "Sec-WebSocket-Accept: " + CreateWebSocketAccept(key) + "\r\n\r\n");
+                await browser.WriteAsync(handshake, 0, handshake.Length).ConfigureAwait(false);
+
+                connection = new BridgeConnection(client, browser);
+                lock (bridgeSync)
+                {
+                    if (disposed)
+                        return;
+                    bridgeConnection = connection;
+                }
+                connected = true;
+                BridgeConnected?.Invoke();
+                await ReadBridgeMessagesAsync(browser, connection).ConfigureAwait(false);
+            }
+            catch (Exception exception) when (
+                exception is IOException
+                || exception is ObjectDisposedException
+                || exception is OperationCanceledException
+                || exception is SocketException
+                || exception is InvalidOperationException)
+            {
+                // Fail closed: any read, frame, or write error ends the bridge.
+            }
+            finally
+            {
+                lock (bridgeSync)
+                {
+                    if (connection != null && ReferenceEquals(bridgeConnection, connection))
+                        bridgeConnection = null;
+                    bridgeReserved = false;
+                }
+                connection?.Abort();
+                if (connected)
+                    BridgeClosed?.Invoke();
+            }
+        }
+
+        private async Task ReadBridgeMessagesAsync(NetworkStream browser, BridgeConnection connection)
+        {
+            using (MemoryStream message = new MemoryStream())
+            {
+                bool fragmentActive = false;
+                while (!cancellation.IsCancellationRequested)
+                {
+                    WebSocketFrame frame = await ReadWebSocketFrameAsync(browser, cancellation.Token).ConfigureAwait(false);
+                    switch (frame.Opcode)
+                    {
+                        case 8:
+                            connection.TrySendClose(1000);
+                            return;
+                        case 9:
+                            connection.Send(10, frame.Payload);
+                            continue;
+                        case 10:
+                            continue;
+                        case 1:
+                            if (fragmentActive)
+                            {
+                                connection.TrySendClose(1002);
+                                return;
+                            }
+                            message.SetLength(0);
+                            message.Write(frame.Payload, 0, frame.Payload.Length);
+                            fragmentActive = !frame.Final;
+                            break;
+                        case 0:
+                            if (!fragmentActive)
+                            {
+                                connection.TrySendClose(1002);
+                                return;
+                            }
+                            if (frame.Payload.Length > MaximumBridgeMessageBytes - message.Length)
+                            {
+                                connection.TrySendClose(1009);
+                                return;
+                            }
+                            message.Write(frame.Payload, 0, frame.Payload.Length);
+                            fragmentActive = !frame.Final;
+                            break;
+                        default:
+                            // Binary frames are not part of the bridge protocol.
+                            connection.TrySendClose(1003);
+                            return;
+                    }
+
+                    if (fragmentActive)
+                        continue;
+                    if (message.Length > MaximumBridgeMessageBytes)
+                    {
+                        connection.TrySendClose(1009);
+                        return;
+                    }
+                    string text;
+                    try
+                    {
+                        text = StrictUtf8.GetString(message.GetBuffer(), 0, (int)message.Length);
+                    }
+                    catch (DecoderFallbackException)
+                    {
+                        connection.TrySendClose(1007);
+                        return;
+                    }
+                    message.SetLength(0);
+                    BridgeMessageReceived?.Invoke(text);
+                }
+            }
+        }
+
+        // Synchronous XHR from the page for ActionScript calls whose return
+        // value is needed in the same ActionScript stack. Answered here on a
+        // server thread so a UI thread blocked on the bridge cannot deadlock.
+        private async Task HandleBridgeSyncRequestAsync(NetworkStream stream, HttpRequest request, string route)
+        {
+            string name = route.Substring(BridgeSyncRoutePrefix.Length);
+            RuffleSynchronousCallHandler handler = SynchronousCallHandler;
+            if (!string.Equals(request.Method, "POST", StringComparison.OrdinalIgnoreCase)
+                || !IsSafeBridgeFunctionName(name)
+                || !IsTrustedOrigin(request)
+                || handler == null)
+            {
+                await WriteResponseAsync(stream, 404, "Not Found", "text/plain", Array.Empty<byte>(), null).ConfigureAwait(false);
+                return;
+            }
+            if (request.Body.Length > MaximumBridgeMessageBytes)
+            {
+                await WriteResponseAsync(stream, 413, "Payload Too Large", "text/plain", Array.Empty<byte>(), null).ConfigureAwait(false);
+                return;
+            }
+
+            string argumentsJson;
+            try
+            {
+                argumentsJson = StrictUtf8.GetString(request.Body);
+            }
+            catch (DecoderFallbackException)
+            {
+                await WriteResponseAsync(stream, 400, "Bad Request", "text/plain", Array.Empty<byte>(), null).ConfigureAwait(false);
+                return;
+            }
+
+            bool handled;
+            string value;
+            try
+            {
+                handled = handler(name, argumentsJson, out value);
+            }
+            catch
+            {
+                await WriteResponseAsync(stream, 500, "Internal Server Error", "text/plain", Array.Empty<byte>(), null).ConfigureAwait(false);
+                return;
+            }
+            if (!handled)
+            {
+                await WriteResponseAsync(stream, 404, "Not Found", "text/plain", Array.Empty<byte>(), null).ConfigureAwait(false);
+                return;
+            }
+
+            byte[] body = Encoding.UTF8.GetBytes(
+                "{\"ok\":true,\"value\":"
+                + (value == null ? "null" : Newtonsoft.Json.JsonConvert.ToString(value))
+                + "}");
+            await WriteResponseAsync(stream, 200, "OK", "application/json; charset=utf-8", body, null).ConfigureAwait(false);
+        }
+
+        private bool IsTrustedOrigin(HttpRequest request)
+        {
+            return request.Headers.TryGetValue("Origin", out string origin)
+                && string.Equals(origin, Origin, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsSafeBridgeFunctionName(string value)
+        {
+            if (string.IsNullOrEmpty(value) || value.Length > MaximumBridgeFunctionCharacters)
+                return false;
+            foreach (char character in value)
+            {
+                if ((character < 'a' || character > 'z')
+                    && (character < 'A' || character > 'Z')
+                    && (character < '0' || character > '9')
+                    && character != '_')
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static string CreateWebSocketAccept(string key)
+        {
+            using (SHA1 sha1 = SHA1.Create())
+            {
+                byte[] hash = sha1.ComputeHash(Encoding.ASCII.GetBytes(key.Trim() + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"));
+                return Convert.ToBase64String(hash);
+            }
+        }
+
         private static async Task RelayWebSocketToTcpAsync(
             NetworkStream browser,
             NetworkStream game,
@@ -588,33 +933,38 @@ namespace Grimoire.Clients
             await writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
             try
             {
-                using (MemoryStream frame = new MemoryStream())
-                {
-                    frame.WriteByte((byte)(0x80 | opcode));
-                    if (payload.Length < 126)
-                    {
-                        frame.WriteByte((byte)payload.Length);
-                    }
-                    else if (payload.Length <= ushort.MaxValue)
-                    {
-                        frame.WriteByte(126);
-                        frame.WriteByte((byte)(payload.Length >> 8));
-                        frame.WriteByte((byte)payload.Length);
-                    }
-                    else
-                    {
-                        frame.WriteByte(127);
-                        for (int shift = 56; shift >= 0; shift -= 8)
-                            frame.WriteByte((byte)((ulong)payload.Length >> shift));
-                    }
-                    frame.Write(payload, 0, payload.Length);
-                    byte[] bytes = frame.ToArray();
-                    await stream.WriteAsync(bytes, 0, bytes.Length, cancellationToken).ConfigureAwait(false);
-                }
+                byte[] bytes = BuildServerFrame(opcode, payload);
+                await stream.WriteAsync(bytes, 0, bytes.Length, cancellationToken).ConfigureAwait(false);
             }
             finally
             {
                 writeLock.Release();
+            }
+        }
+
+        private static byte[] BuildServerFrame(int opcode, byte[] payload)
+        {
+            using (MemoryStream frame = new MemoryStream(payload.Length + 10))
+            {
+                frame.WriteByte((byte)(0x80 | opcode));
+                if (payload.Length < 126)
+                {
+                    frame.WriteByte((byte)payload.Length);
+                }
+                else if (payload.Length <= ushort.MaxValue)
+                {
+                    frame.WriteByte(126);
+                    frame.WriteByte((byte)(payload.Length >> 8));
+                    frame.WriteByte((byte)payload.Length);
+                }
+                else
+                {
+                    frame.WriteByte(127);
+                    for (int shift = 56; shift >= 0; shift -= 8)
+                        frame.WriteByte((byte)((ulong)payload.Length >> shift));
+                }
+                frame.Write(payload, 0, payload.Length);
+                return frame.ToArray();
             }
         }
 
@@ -747,14 +1097,73 @@ namespace Grimoire.Clients
         {
             if (disposed)
                 return;
-            disposed = true;
+            BridgeConnection connection;
+            lock (bridgeSync)
+            {
+                disposed = true;
+                connection = bridgeConnection;
+            }
             cancellation.Cancel();
             listener.Stop();
+            connection?.Abort();
             lock (clientsSync)
             {
                 foreach (TcpClient client in clients)
                     client.Dispose();
                 clients.Clear();
+            }
+        }
+
+        private sealed class BridgeConnection
+        {
+            private readonly object writeSync = new object();
+            private readonly TcpClient client;
+            private readonly NetworkStream stream;
+            private int aborted;
+
+            public BridgeConnection(TcpClient client, NetworkStream stream)
+            {
+                this.client = client;
+                this.stream = stream;
+            }
+
+            // Synchronous so a caller on the UI thread never waits on a
+            // continuation; bounded by the socket send timeout.
+            public void Send(int opcode, byte[] payload)
+            {
+                if (Volatile.Read(ref aborted) != 0)
+                    throw new ObjectDisposedException(nameof(BridgeConnection));
+                byte[] frame = BuildServerFrame(opcode, payload);
+                lock (writeSync)
+                    stream.Write(frame, 0, frame.Length);
+            }
+
+            public void TrySendClose(int status)
+            {
+                try
+                {
+                    Send(8, new[] { (byte)(status >> 8), (byte)status });
+                }
+                catch (Exception exception) when (
+                    exception is IOException
+                    || exception is ObjectDisposedException
+                    || exception is SocketException
+                    || exception is InvalidOperationException)
+                {
+                }
+            }
+
+            public void Abort()
+            {
+                if (Interlocked.Exchange(ref aborted, 1) != 0)
+                    return;
+                try
+                {
+                    client.Close();
+                }
+                catch (Exception exception) when (exception is SocketException || exception is ObjectDisposedException)
+                {
+                }
             }
         }
 

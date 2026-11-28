@@ -19,7 +19,7 @@ all of these contracts per `ClientSession`:
 | --- | --- | --- |
 | AVM2 and display | Loads `grimoire-exodus.swf`, which loads the current official AQW client | The same checked-in bootstrap SWF reaches 100%, remains interactive, and renders at the existing game surface size |
 | C# to ActionScript | Synchronous `CallFunction` with XML values | `IFlashBridge` remains synchronous to callers and returns the same CLR values for every registered callback |
-| ActionScript to C# | Synchronous `ExternalInterface.call`; `modifyServers` returns a value immediately | Ruffle calls a synchronous WebView2 host object and receives the modified login response in the same ActionScript stack |
+| ActionScript to C# | Synchronous `ExternalInterface.call`; `modifyServers` returns a value immediately | Ruffle sends notifications over the page's bridge socket and receives the modified login response through a synchronous loopback request in the same ActionScript stack |
 | Packet observation | The bootstrap observes SmartFox events and reports packets through the host bridge | `packetFromClient`, `packetFromServer`, `packet`, `xtPacket`, and `pext` reach the owning session's `Proxy` in order |
 | Raw sockets | Flash opens the selected SmartFox TCP endpoint directly | Ruffle's web socket API is mapped through a loopback WebSocket-to-TCP tunnel to the exact server selected from the official login response |
 | HTTP assets and login | Flash security policy permits the official AQW origin | A loopback HTTP adapter forwards only `https://game.aq.com/game/` requests, including login POSTs, without logging request bodies or credentials |
@@ -44,19 +44,40 @@ loopback service supplies the pieces a browser sandbox cannot provide:
 4. Rewrite the authenticated server list to synthetic loopback socket slots.
 5. Map each slot to the original host and port and relay binary WebSocket
    frames to that TCP endpoint.
-6. Dispatch ActionScript host calls synchronously through a WebView2 host
-   object while keeping the owning `ClientSessionContext` active.
-7. Keep return-bearing callbacks such as `modifyServers` synchronous, but post
-   packet and notification callbacks to one ordered UI queue after the browser
-   host call returns. This prevents a packet handler that calls ActionScript
-   from re-entering WebView2's blocked host-object stack.
-8. Execute bot-to-ActionScript calls on the WebView UI thread and synchronously
-   return their JSON result to existing bot code with a bounded timeout.
+6. Carry every C#-to-ActionScript call over one tokenized loopback WebSocket
+   (`<token>/bridge`) that the page opens before it reports `bridgeReady`. The
+   local host accepts exactly one connection per client, requires the exact
+   path and the host's own `Origin`, accepts text frames only, caps each
+   message at 4 MiB, and closes on any protocol violation. The host sends
+   `{"id":n,"type":"call","name":..,"args":[..]}`; the page runs the call
+   synchronously inside Ruffle and answers
+   `{"id":n,"type":"result","ok":true,"value":..}` or
+   `{"id":n,"type":"result","ok":false,"error":".."}`.
+7. Send packet and notification callbacks from the page to the host as
+   fire-and-forget `{"type":"ext","name":..,"args":"<JSON array>"}`
+   messages, buffered in order (at most 1,024, with drops reported) until the
+   socket opens. The host feeds them to one ordered, bounded, time-sliced UI
+   queue. Return-bearing callbacks such as `modifyServers` use a synchronous
+   XHR to `<token>/bridge-sync/<name>` instead, which the local host answers
+   on its own server thread with the same token, `Origin`, and size checks; UI
+   side effects of the rewrite are posted to the UI thread afterwards. The
+   page uses no WebView2 host object, because a synchronous host-object call
+   would deadlock while the UI thread waits on the socket.
+8. Block the calling thread, UI or worker, on the call's completion without
+   pumping messages; the local host's reader thread completes it. Timers,
+   clicks, and posted callbacks therefore cannot start nested bridge calls
+   during a wait, matching Flash ActiveX `CallFunction`. UI-thread calls time
+   out after 5 seconds and worker calls after 15 seconds. After a UI-thread
+   timeout, further UI-thread calls fail immediately until the page answers
+   again. Socket close, page navigation, a fatal browser process failure, a
+   shared-frame failure, or disposal fails every pending call at once.
 
 This route uses supported public Ruffle web APIs and avoids maintaining a Rust
-fork. Its main risk is the synchronous compatibility shim over WebView2's
-asynchronous script API; calls must be serialized on the UI thread, bounded,
-and rejected on re-entrancy instead of hanging the application.
+fork. Its main risk is the synchronous call contract over an asynchronous
+browser; calls are correlated by id, bounded by the timeouts above, and never
+wait by pumping the UI message loop, so they cannot re-enter the application.
+WebView2 creation and frame attachment still complete through the UI message
+loop during initialization only.
 
 ### B. Custom native Ruffle host/helper — deferred fallback
 
@@ -147,8 +168,8 @@ host calls return `Undefined`, so bots and packet handling cannot work.
 - `modifyServers` is the only current outbound ActionScript call that needs an
   immediate non-null return. It must run inside the session context before the
   response is rewritten for socket slots.
-- Packet calls remain ordered because each ActionScript call synchronously
-  enters the owning bridge before returning.
+- Packet calls remain ordered because the page sends them on one socket and
+  the host appends them to one ordered queue.
 
 Result: the adapter can preserve the public bot ABI without changing legacy
 GBot files. Automated bridge tests and live AQW acceptance remain mandatory.
@@ -156,9 +177,10 @@ GBot files. Automated bridge tests and live AQW acceptance remain mandatory.
 ### Review 2 — multi-client, threading, and recovery
 
 - Each page has its own random origin path, server map, WebSocket paths, and
-  bridge host object.
-- Script calls are marshalled to the owning WebView UI thread and serialized
-  there. No static Ruffle player or server map is allowed.
+  bridge socket.
+- Calls from any thread go over the owning page's bridge socket and are
+  correlated by id; callers block without pumping messages. No static Ruffle
+  player or server map is allowed.
 - Background/inactive-client visibility policy continues to operate on the
   engine-neutral host control.
 - Session cancellation closes only that client's network activity.

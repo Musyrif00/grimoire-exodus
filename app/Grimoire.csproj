@@ -342,6 +342,7 @@
     <Compile Include="Grimoire.Clients\ClientSessionManager.cs" />
     <Compile Include="Grimoire.Clients\ClientSessionState.cs" />
     <Compile Include="Grimoire.Clients\GameEngineKind.cs" />
+    <Compile Include="Grimoire.Clients\HostCallbackQueue.cs" />
     <Compile Include="Grimoire.Clients\IFlashBridge.cs" />
     <Compile Include="Grimoire.Clients\IRuffleFrameHost.cs" />
     <Compile Include="Grimoire.Clients\RuffleEngineAvailability.cs" />

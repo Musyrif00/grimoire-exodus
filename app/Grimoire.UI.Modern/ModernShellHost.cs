@@ -34,6 +34,7 @@ namespace Grimoire.UI.Modern
         private bool requestDispatchScheduled;
         private bool statePublicationScheduled;
         private bool forceStatePublication;
+        private bool stateTickRunning;
         private long eventSequence;
         private string lastStateJson;
 
@@ -462,7 +463,21 @@ namespace Grimoire.UI.Modern
 
         private void StateTimer_Tick(object sender, EventArgs e)
         {
-            PublishState(false);
+            // Skip a tick while the previous one is still running (for
+            // example when its work pumped messages). The bootstrap reads only
+            // cached session state and never calls into a game bridge, so a
+            // tick cannot reach a Ruffle client that is not ready.
+            if (stateTickRunning)
+                return;
+            stateTickRunning = true;
+            try
+            {
+                PublishState(false);
+            }
+            finally
+            {
+                stateTickRunning = false;
+            }
         }
 
         private void PublishState(bool force)

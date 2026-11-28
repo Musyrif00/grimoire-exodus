@@ -184,15 +184,31 @@ namespace Grimoire.Tools
 
         internal static string ModifyServerList(string response)
         {
+            string modified = ModifyServerList(response, out Action applyLoginState);
+            applyLoginState?.Invoke();
+            return modified;
+        }
+
+        /// <summary>
+        /// Rewrites the login response without touching UI or session state.
+        /// The returned action applies the server-list and identity side
+        /// effects in their original order; it is only assigned when the
+        /// rewrite succeeds and must run on the UI thread inside the owning
+        /// session context.
+        /// </summary>
+        internal static string ModifyServerList(string response, out Action applyLoginState)
+        {
+            applyLoginState = null;
             if (response.StartsWith("{\"login\"") && response.EndsWith("}"))
             {
-                return ServersFromJson(response);
+                return ServersFromJson(response, out applyLoginState);
             }
             return response;
         }
 
-        private static string ServersFromJson(String json)
+        private static string ServersFromJson(String json, out Action applyLoginState)
         {
+            applyLoginState = null;
             JObject packet = (JObject)JObject.Parse(json);
             JObject login = (JObject)packet["login"];
             JArray servers = (JArray)packet["servers"];
@@ -216,9 +232,13 @@ namespace Grimoire.Tools
                     Ip = server.GetValue("sIP")?.ToString()
                 };
             }
-            BotManager.Instance.OnServersLoaded(array);
-            ParseAvatarDatas(login);
-            return packet.ToString(Newtonsoft.Json.Formatting.None);
+            string modified = packet.ToString(Newtonsoft.Json.Formatting.None);
+            applyLoginState = delegate
+            {
+                BotManager.Instance.OnServersLoaded(array);
+                ParseAvatarDatas(login);
+            };
+            return modified;
         }
 
         private static void ParseAvatarDatas(JObject loginResponse)

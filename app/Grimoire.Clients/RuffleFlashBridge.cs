@@ -7,6 +7,7 @@ using Microsoft.Web.WebView2.WinForms;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -26,12 +27,13 @@ namespace Grimoire.Clients
     /// </summary>
     public sealed class RuffleFlashBridge : IFlashBridge
     {
+        // Worker (bot, auto-attack, timer) callers keep the original bound.
         private const int ScriptTimeoutMilliseconds = 15000;
+        // UI-thread callers block without pumping, so they get a shorter
+        // bound and fail fast after one timeout until the page answers again.
+        private const int UiCallTimeoutMilliseconds = 5000;
         private const int MaximumBridgeFunctionCharacters = 128;
         private const int MaximumBridgeMessageCharacters = 4 * 1024 * 1024;
-        private const int MaximumQueuedHostCallbacks = 4096;
-        private const int MaximumCallbacksPerDrain = 32;
-        private const int CallbackDrainTimeSliceMilliseconds = 8;
         private const int PersistentLoopbackPortBase = 39280;
         private const string PersistentProfileDirectoryName = "PersistentProfile";
 
@@ -45,16 +47,22 @@ namespace Grimoire.Clients
         private readonly bool deleteProfileOnDispose;
         private readonly string frameName;
         private readonly int preferredLoopbackPort;
-        private readonly object callbackSync = new object();
-        private readonly Queue<QueuedHostCallback> callbackQueue = new Queue<QueuedHostCallback>();
+        private readonly HostCallbackQueue hostCallbacks;
+        private readonly ConcurrentDictionary<long, TaskCompletionSource<string>> pendingCalls =
+            new ConcurrentDictionary<long, TaskCompletionSource<string>>();
         private Uri trustedDocumentUri;
         private ClientSession session;
-        private RuffleLocalHost localHost;
+        // Read by bot and timer threads; written on the UI thread.
+        private volatile RuffleLocalHost localHost;
         private IRuffleFrame sharedFrame;
-        private bool navigationReady;
-        private bool scriptInvocationInProgress;
-        private bool callbackDrainScheduled;
-        private bool disposed;
+        // Read from bot and timer threads.
+        private volatile bool navigationReady;
+        // The page's bridge socket; written on the local host's reader thread.
+        private volatile bool bridgeConnected;
+        private long nextCallId;
+        // 1 after a UI-thread call timed out, until the page answers again.
+        private int uiFailFast;
+        private volatile bool disposed;
 
         public RuffleFlashBridge()
             : this(null, Guid.NewGuid().ToString("N"), 0, true)
@@ -102,6 +110,11 @@ namespace Grimoire.Clients
                     ?? throw new ArgumentException("The shared Ruffle host has no invocation control.", nameof(sharedFrameHost));
             }
             hostObject = new RuffleHostObject(this);
+            hostCallbacks = new HostCallbackQueue(
+                () => sharedFrameHost == null ? (Control)webView : sharedHostControl,
+                () => session,
+                (function, arguments) => FlashCall?.Invoke(null, function, arguments),
+                (exception, function) => HandleFailure(exception, function));
         }
 
         public GameEngineKind Engine => GameEngineKind.Ruffle;
@@ -138,14 +151,18 @@ namespace Grimoire.Clients
             string runtimeDirectory = Path.Combine(AppPaths.ApplicationDirectory, "Ruffle");
             string pagePath = Path.Combine(AppPaths.ApplicationDirectory, "Resources", "Ruffle", "index.html");
             string page = File.ReadAllText(pagePath);
-            localHost = new RuffleLocalHost(
+            RuffleLocalHost host = new RuffleLocalHost(
                 runtimeDirectory,
                 swf,
                 page,
                 serverMap,
                 preferredLoopbackPort);
-            trustedDocumentUri = new Uri(localHost.BaseUrl + "index.html");
+            AttachLocalHost(host);
+            trustedDocumentUri = new Uri(host.BaseUrl + "index.html");
 
+            // Initialization still waits by pumping: WebView2 creation and
+            // frame attachment complete through the UI message loop. Game
+            // calls never do; see Invoke.
             if (sharedFrameHost != null)
             {
                 try
@@ -163,8 +180,7 @@ namespace Grimoire.Clients
                 catch
                 {
                     sharedFrameHost.DetachRuffleFrame(frameName);
-                    localHost.Dispose();
-                    localHost = null;
+                    DetachLocalHost();
                     throw;
                 }
             }
@@ -175,15 +191,40 @@ namespace Grimoire.Clients
                 ScriptTimeoutMilliseconds);
             WaitForUiTask(webView.EnsureCoreWebView2Async(environment), ScriptTimeoutMilliseconds);
             ConfigureBrowser();
-            webView.CoreWebView2.AddHostObjectToScript("grimoire", hostObject);
             webView.NavigationCompleted += WebView_NavigationCompleted;
             webView.CoreWebView2.ProcessFailed += CoreWebView2_ProcessFailed;
-            webView.CoreWebView2.Navigate(localHost.BaseUrl + "index.html");
+            webView.CoreWebView2.Navigate(host.BaseUrl + "index.html");
+        }
+
+        // The page's bridge socket is the only call channel; it belongs to
+        // the page, so standalone and shared-frame modes share this path.
+        private void AttachLocalHost(RuffleLocalHost host)
+        {
+            host.BridgeConnected += LocalHost_BridgeConnected;
+            host.BridgeMessageReceived += LocalHost_BridgeMessageReceived;
+            host.BridgeClosed += LocalHost_BridgeClosed;
+            host.SynchronousCallHandler = HandleSynchronousHostCall;
+            localHost = host;
+        }
+
+        private void DetachLocalHost()
+        {
+            RuffleLocalHost host = localHost;
+            localHost = null;
+            bridgeConnected = false;
+            if (host == null)
+                return;
+            host.BridgeConnected -= LocalHost_BridgeConnected;
+            host.BridgeMessageReceived -= LocalHost_BridgeMessageReceived;
+            host.BridgeClosed -= LocalHost_BridgeClosed;
+            host.SynchronousCallHandler = null;
+            host.Dispose();
         }
 
         private void SharedFrame_Failed(Exception exception)
         {
             navigationReady = false;
+            FailPendingCalls(new InvalidOperationException("The embedded Ruffle frame stopped before the game answered."));
             HandleFailure(
                 exception ?? new InvalidOperationException("The embedded Ruffle frame stopped unexpectedly."),
                 "SharedFrame");
@@ -214,7 +255,14 @@ namespace Grimoire.Clients
         private void CoreWebView2_NavigationStarting(object sender, CoreWebView2NavigationStartingEventArgs e)
         {
             if (!IsTrustedTopLevelDocument(e.Uri))
+            {
                 e.Cancel = true;
+                return;
+            }
+
+            // A permitted navigation replaces the page that owns any call in
+            // flight; it can never answer those calls.
+            FailPendingCalls(new InvalidOperationException("The Ruffle page navigated before the game answered."));
         }
 
         private bool IsTrustedTopLevelDocument(string value)
@@ -244,6 +292,7 @@ namespace Grimoire.Clients
                 return;
 
             navigationReady = false;
+            FailPendingCalls(new InvalidOperationException("The local Ruffle page could not be loaded."));
             if (!e.IsSuccess || !trustedSource)
                 HandleFailure(new InvalidOperationException("The local Ruffle page could not be loaded."), "Navigation");
         }
@@ -259,6 +308,7 @@ namespace Grimoire.Clients
                 return;
 
             navigationReady = false;
+            FailPendingCalls(new InvalidOperationException("The Ruffle browser process stopped before the game answered."));
             HandleFailure(
                 new InvalidOperationException(
                     "The Ruffle browser process stopped unexpectedly (" + e.ProcessFailedKind + ")."),
@@ -300,17 +350,13 @@ namespace Grimoire.Clients
             IDisposable scope = session == null ? null : ClientSessionContext.Push(session);
             try
             {
-                string first = arguments.Count == 0 || arguments[0].Type == JTokenType.Null
-                    ? string.Empty
-                    : arguments[0].Type == JTokenType.String
-                        ? arguments[0].Value<string>()
-                        : arguments[0].ToString(Formatting.None);
+                string first = FirstArgument(arguments);
                 if (RequiresDeferredHostCallback(function))
                 {
                     object[] callbackArguments = arguments
                         .Select(argument => argument.ToObject<object>())
                         .ToArray();
-                    QueueHostCallback(function, first, callbackArguments);
+                    hostCallbacks.Enqueue(function, first, callbackArguments);
                     return null;
                 }
 
@@ -327,7 +373,7 @@ namespace Grimoire.Clients
                         return serverMap.Rewrite(first.Trim());
                     case "bridgeReady":
                         navigationReady = true;
-                        ScheduleHostCallbackDrain();
+                        hostCallbacks.ScheduleDrain();
                         return null;
                     case "loadError":
                         HandleFailure(new InvalidOperationException(string.IsNullOrWhiteSpace(first)
@@ -335,6 +381,10 @@ namespace Grimoire.Clients
                             : first), function);
                         if (session != null && !session.IsDisposed && !session.IsReady)
                             session.MarkFaulted();
+                        return null;
+                    case "bridgeDropped":
+                        HandleFailure(new InvalidOperationException(
+                            "Ruffle dropped " + first + " host callbacks that did not fit the bridge queue or size limit."), function);
                         return null;
                     default:
                         return null;
@@ -351,138 +401,233 @@ namespace Grimoire.Clients
             }
         }
 
-        private void QueueHostCallback(string function, string firstArgument, object[] arguments)
+        internal static string FirstArgument(JArray arguments)
         {
-            lock (callbackSync)
-            {
-                if (disposed)
-                    return;
-                if (callbackQueue.Count >= MaximumQueuedHostCallbacks)
-                    throw new InvalidOperationException("Ruffle produced callbacks faster than Grimoire could safely process them.");
-
-                callbackQueue.Enqueue(new QueuedHostCallback(function, firstArgument, arguments));
-            }
-
-            ScheduleHostCallbackDrain();
+            return arguments.Count == 0 || arguments[0].Type == JTokenType.Null
+                ? string.Empty
+                : arguments[0].Type == JTokenType.String
+                    ? arguments[0].Value<string>()
+                    : arguments[0].ToString(Formatting.None);
         }
 
-        private void ScheduleHostCallbackDrain(bool yieldToMessageLoop = false)
+        // Local host server thread. Only return-bearing ActionScript calls
+        // arrive here; everything that touches UI or session state is posted
+        // to the UI thread so a UI thread blocked on the bridge cannot
+        // deadlock the page's synchronous XHR.
+        private bool HandleSynchronousHostCall(string function, string argumentsJson, out string value)
         {
-            lock (callbackSync)
-            {
-                if (disposed || callbackQueue.Count == 0 || callbackDrainScheduled)
-                    return;
-                callbackDrainScheduled = true;
-            }
+            value = null;
+            if (!string.Equals(function, "modifyServers", StringComparison.Ordinal))
+                return false;
+            if (disposed || (argumentsJson != null && argumentsJson.Length > MaximumBridgeMessageCharacters))
+                return true;
 
-            Control dispatcher = sharedFrameHost == null ? (Control)webView : sharedHostControl;
-            if (!dispatcher.IsHandleCreated || dispatcher.IsDisposed)
-            {
-                ClearQueuedHostCallbacks();
-                return;
-            }
-
+            Action applyLoginState = null;
+            IDisposable scope = null;
             try
             {
-                // A WebView host-object call blocks Ruffle's JavaScript stack
-                // until Dispatch returns. Packet handlers can synchronously
-                // call back into ActionScript, so running them in that stack
-                // deadlocks at the first server login response. Posting one
-                // ordered drain lets the host call return before any handler
-                // is allowed to invoke Ruffle again.
-                if (!yieldToMessageLoop)
-                {
-                    dispatcher.BeginInvoke(new Action(DrainHostCallbacks));
-                    return;
-                }
+                JArray arguments = string.IsNullOrWhiteSpace(argumentsJson)
+                    ? new JArray()
+                    : JArray.Parse(argumentsJson);
+                ClientSession owner = session;
+                if (owner != null && !owner.IsDisposed)
+                    scope = ClientSessionContext.Push(owner);
+                value = serverMap.Rewrite(FirstArgument(arguments).Trim(), out applyLoginState);
+            }
+            catch (Exception exception)
+            {
+                value = null;
+                HandleFailure(exception, function);
+            }
+            finally
+            {
+                scope?.Dispose();
+                if (applyLoginState != null)
+                    PostToUi(delegate { RunInSession(applyLoginState, function); });
+            }
+            return true;
+        }
 
-                // Posting another BeginInvoke while WinForms is already draining
-                // posted callbacks can keep Application.DoEvents/message dispatch
-                // inside the same work chain. Delay the continuation by one tick
-                // so paint, input, and synchronous Control.Invoke work can run.
-                Task.Delay(1).ContinueWith(
-                    delegate
-                    {
-                        if (disposed)
-                            return;
-                        try
-                        {
-                            dispatcher.BeginInvoke(new Action(DrainHostCallbacks));
-                        }
-                        catch (InvalidOperationException)
-                        {
-                            ClearQueuedHostCallbacks();
-                        }
-                    },
-                    CancellationToken.None,
-                    TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default);
+        private void RunInSession(Action action, string function)
+        {
+            if (disposed)
+                return;
+            ClientSession owner = session;
+            IDisposable scope = null;
+            try
+            {
+                if (owner != null && !owner.IsDisposed)
+                    scope = ClientSessionContext.Push(owner);
+                action();
+            }
+            catch (Exception exception)
+            {
+                HandleFailure(exception, function);
+            }
+            finally
+            {
+                scope?.Dispose();
+            }
+        }
+
+        private bool PostToUi(Action action)
+        {
+            Control dispatcher = sharedFrameHost == null ? (Control)webView : sharedHostControl;
+            if (disposed || dispatcher == null || dispatcher.IsDisposed || !dispatcher.IsHandleCreated)
+                return false;
+            try
+            {
+                dispatcher.BeginInvoke(action);
+                return true;
             }
             catch (InvalidOperationException)
             {
-                ClearQueuedHostCallbacks();
+                return false;
             }
         }
 
-        private void DrainHostCallbacks()
+        private void LocalHost_BridgeConnected()
         {
-            lock (callbackSync)
-                callbackDrainScheduled = false;
-            if (scriptInvocationInProgress)
+            if (disposed)
                 return;
+            Volatile.Write(ref uiFailFast, 0);
+            bridgeConnected = true;
+        }
 
-            Stopwatch timeSlice = Stopwatch.StartNew();
-            int processed = 0;
-            while (true)
+        private void LocalHost_BridgeClosed()
+        {
+            bridgeConnected = false;
+            FailPendingCalls(new InvalidOperationException("The Ruffle bridge closed before the game answered."));
+            // The socket also closes when the browser surface is torn down
+            // ahead of this bridge, so the close itself is only a warning.
+            // Calls it interrupted report their own failures, and page loss is
+            // reported by the navigation and process-failure handlers.
+            if (!disposed)
+                StartupDiagnostics.RecordWarning("Ruffle engine", new InvalidOperationException("The Ruffle bridge connection closed."));
+        }
+
+        // The connection's reader thread, one message at a time in order.
+        private void LocalHost_BridgeMessageReceived(string text)
+        {
+            if (disposed)
+                return;
+            if (!TryReadBridgeEnvelope(text, out string type, out long id, out string name, out string arguments))
             {
-                QueuedHostCallback callback;
-                lock (callbackSync)
-                {
-                    if (disposed || callbackQueue.Count == 0)
-                    {
-                        callbackQueue.Clear();
-                        return;
-                    }
-                    callback = callbackQueue.Dequeue();
-                }
+                localHost?.CloseBridgeConnection();
+                return;
+            }
 
-                IDisposable scope = session == null ? null : ClientSessionContext.Push(session);
-                try
-                {
-                    FlashCall?.Invoke(null, callback.Function, callback.Arguments);
-                    Flash.NotifyFlashCall(null, callback.Function, callback.Arguments);
-                    Proxy.Instance?.LogPackets(callback.Function, callback.FirstArgument);
-                }
-                catch (Exception exception)
-                {
-                    HandleFailure(exception, callback.Function);
-                }
-                finally
-                {
-                    scope?.Dispose();
-                }
+            if (string.Equals(type, "result", StringComparison.Ordinal))
+            {
+                if (pendingCalls.TryGetValue(id, out TaskCompletionSource<string> completion))
+                    completion.TrySetResult(text);
+                // Any answer, including a late one for a timed-out call, shows
+                // the page is processing calls again.
+                Volatile.Write(ref uiFailFast, 0);
+                return;
+            }
 
-                processed++;
-                if (processed >= MaximumCallbacksPerDrain
-                    || timeSlice.ElapsedMilliseconds >= CallbackDrainTimeSliceMilliseconds)
+            if (name.Length > MaximumBridgeFunctionCharacters)
+            {
+                localHost?.CloseBridgeConnection();
+                return;
+            }
+            try
+            {
+                if (RequiresDeferredHostCallback(name))
                 {
-                    // Login and room transitions can enqueue hundreds of packets
-                    // at once. Yield between bounded slices so WinForms can paint
-                    // and synchronous game/options calls can run without changing
-                    // callback order or moving packet handlers off the UI thread.
-                    ScheduleHostCallbackDrain(true);
-                    return;
+                    // Thread-safe: parses and appends to the ordered queue,
+                    // whose drain is posted to the UI thread.
+                    Dispatch(name, arguments);
                 }
+                else
+                {
+                    PostToUi(delegate { Dispatch(name, arguments); });
+                }
+            }
+            catch (ObjectDisposedException)
+            {
+                // The owning session closed while the page was still sending.
             }
         }
 
-        private void ClearQueuedHostCallbacks()
+        /// <summary>
+        /// Reads only the envelope fields of a page message. Results stop as
+        /// soon as their id is known so a large value is parsed only once, by
+        /// the waiting caller.
+        /// </summary>
+        internal static bool TryReadBridgeEnvelope(
+            string text,
+            out string type,
+            out long id,
+            out string name,
+            out string arguments)
         {
-            lock (callbackSync)
+            type = null;
+            id = 0;
+            name = null;
+            arguments = null;
+            bool hasId = false;
+            if (string.IsNullOrEmpty(text))
+                return false;
+            try
             {
-                callbackQueue.Clear();
-                callbackDrainScheduled = false;
+                using (JsonTextReader reader = new JsonTextReader(new StringReader(text)))
+                {
+                    reader.DateParseHandling = DateParseHandling.None;
+                    if (!reader.Read() || reader.TokenType != JsonToken.StartObject)
+                        return false;
+                    while (reader.Read() && reader.TokenType != JsonToken.EndObject)
+                    {
+                        if (reader.TokenType != JsonToken.PropertyName)
+                            return false;
+                        string property = (string)reader.Value;
+                        if (!reader.Read())
+                            return false;
+                        switch (property)
+                        {
+                            case "type":
+                                if (reader.TokenType != JsonToken.String)
+                                    return false;
+                                type = (string)reader.Value;
+                                break;
+                            case "id":
+                                if (reader.TokenType != JsonToken.Integer || !(reader.Value is long))
+                                    return false;
+                                id = (long)reader.Value;
+                                hasId = true;
+                                break;
+                            case "name":
+                                if (reader.TokenType != JsonToken.String)
+                                    return false;
+                                name = (string)reader.Value;
+                                break;
+                            case "args":
+                                if (reader.TokenType != JsonToken.String)
+                                    return false;
+                                arguments = (string)reader.Value;
+                                break;
+                            default:
+                                reader.Skip();
+                                break;
+                        }
+                        if (hasId && string.Equals(type, "result", StringComparison.Ordinal))
+                            return true;
+                    }
+                }
             }
+            catch (JsonException)
+            {
+                return false;
+            }
+            return string.Equals(type, "ext", StringComparison.Ordinal)
+                && !string.IsNullOrWhiteSpace(name);
+        }
+
+        private void FailPendingCalls(Exception exception)
+        {
+            foreach (KeyValuePair<long, TaskCompletionSource<string>> pending in pendingCalls)
+                pending.Value.TrySetException(exception);
         }
 
         internal static bool RequiresDeferredHostCallback(string function)
@@ -490,7 +635,8 @@ namespace Grimoire.Clients
             return !string.Equals(function, "progress", StringComparison.Ordinal)
                 && !string.Equals(function, "modifyServers", StringComparison.Ordinal)
                 && !string.Equals(function, "bridgeReady", StringComparison.Ordinal)
-                && !string.Equals(function, "loadError", StringComparison.Ordinal);
+                && !string.Equals(function, "loadError", StringComparison.Ordinal)
+                && !string.Equals(function, "bridgeDropped", StringComparison.Ordinal);
         }
 
         public T Call<T>(string function, params object[] args)
@@ -612,53 +758,188 @@ namespace Grimoire.Clients
             {
                 throw new ArgumentException("A game callback name is required.", nameof(function));
             }
-            if (!navigationReady
-                || (sharedFrameHost == null && webView.CoreWebView2 == null)
-                || (sharedFrameHost != null && sharedFrame == null))
-                throw new InvalidOperationException("Ruffle is not ready yet.");
+            // Plain fields only: this runs on UI, bot, and timer threads.
+            RuffleLocalHost host = localHost;
+            if (!navigationReady || !bridgeConnected || host == null)
+                throw new RuffleNotReadyException();
 
-            Control dispatcher = sharedFrameHost == null ? (Control)webView : sharedHostControl;
-            if (dispatcher.InvokeRequired)
-                return (JToken)dispatcher.Invoke(new Func<JToken>(() => InvokeOnUi(function, args)));
-            return InvokeOnUi(function, args);
-        }
+            bool onUiThread = Thread.CurrentThread.ManagedThreadId == ownerThreadId;
+            if (onUiThread && Volatile.Read(ref uiFailFast) != 0)
+                throw new RuffleNotReadyException("Ruffle is still busy with an earlier game call.");
 
-        private JToken InvokeOnUi(string function, object[] args)
-        {
-            if (scriptInvocationInProgress)
-                throw new InvalidOperationException("Ruffle is already processing a game callback.");
-
-            scriptInvocationInProgress = true;
+            long id = Interlocked.Increment(ref nextCallId);
+            string message = BuildCallMessage(id, function, args);
+            TaskCompletionSource<string> completion =
+                new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            pendingCalls[id] = completion;
             try
             {
-                string envelope = JsonConvert.SerializeObject(new
+                // Registered before this check so a concurrent close either
+                // is seen here or fails the call through FailPendingCalls.
+                if (!bridgeConnected)
+                    throw new RuffleNotReadyException();
+                try
                 {
-                    name = function,
-                    args = args ?? Array.Empty<object>()
-                });
-                if (envelope.Length > MaximumBridgeMessageCharacters)
-                    throw new InvalidOperationException("The Ruffle game callback exceeded the safety limit.");
+                    host.SendBridgeMessage(message);
+                }
+                catch (InvalidOperationException) when (!host.IsBridgeConnected)
+                {
+                    throw new RuffleNotReadyException();
+                }
 
-                string script = "window.grimoireInvoke(" + JsonConvert.SerializeObject(envelope) + ");";
-                Task<string> invocation = sharedFrameHost == null
-                    ? webView.ExecuteScriptAsync(script)
-                    : sharedFrame.ExecuteScriptAsync(script);
-                string encoded = WaitForUiTask(invocation, ScriptTimeoutMilliseconds);
-                if (encoded == null || encoded.Length > MaximumBridgeMessageCharacters)
-                    throw new InvalidOperationException("The Ruffle game response exceeded the safety limit.");
-
-                string responseText = JsonConvert.DeserializeObject<string>(encoded);
-                if (responseText == null || responseText.Length > MaximumBridgeMessageCharacters)
-                    throw new InvalidOperationException("The Ruffle game response exceeded the safety limit.");
-                JObject response = JObject.Parse(responseText);
-                if (response["ok"]?.Value<bool>() != true)
-                    throw new InvalidOperationException(response["error"]?.Value<string>() ?? "The Ruffle game callback failed.");
-                return response["value"];
+                // Block the calling thread without pumping messages. The
+                // reply is completed by the local host's reader thread, so a
+                // UI-thread caller never runs timers, clicks, or posted
+                // callbacks (and therefore never re-enters the bridge) while
+                // it waits, matching Flash ActiveX CallFunction.
+                int timeout = onUiThread ? UiCallTimeoutMilliseconds : ScriptTimeoutMilliseconds;
+                if (!WaitWithoutPumping(completion.Task, timeout))
+                {
+                    if (onUiThread)
+                    {
+                        Volatile.Write(ref uiFailFast, 1);
+                        // The answer may have landed between the timeout and
+                        // the flag; the reader clears the flag only after it
+                        // completes the call.
+                        if (completion.Task.IsCompleted)
+                            Volatile.Write(ref uiFailFast, 0);
+                    }
+                    throw new TimeoutException("Ruffle did not respond before the safety timeout.");
+                }
+                return ParseInvocationResponse(completion.Task.GetAwaiter().GetResult());
             }
             finally
             {
-                scriptInvocationInProgress = false;
-                ScheduleHostCallbackDrain();
+                pendingCalls.TryRemove(id, out TaskCompletionSource<string> ignored);
+            }
+        }
+
+        private static bool WaitWithoutPumping(Task task, int timeoutMilliseconds)
+        {
+            try
+            {
+                return task.Wait(timeoutMilliseconds);
+            }
+            catch (AggregateException)
+            {
+                // Completed with a failure; the caller rethrows the original
+                // exception through GetAwaiter().GetResult().
+                return true;
+            }
+        }
+
+        private static string BuildCallMessage(long id, string function, object[] args)
+        {
+            string message = JsonConvert.SerializeObject(new
+            {
+                id,
+                type = "call",
+                name = function,
+                args = args ?? Array.Empty<object>()
+            });
+            if (message.Length > MaximumBridgeMessageCharacters)
+                throw new InvalidOperationException("The Ruffle game callback exceeded the safety limit.");
+            return message;
+        }
+
+        /// <summary>
+        /// Parses one result message: <c>{"id":n,"type":"result","ok":true,
+        /// "value":...}</c> or <c>{"ok":false,"error":"..."}</c>.
+        /// </summary>
+        internal static JToken ParseInvocationResponse(string responseText)
+        {
+            if (responseText == null || responseText.Length > MaximumBridgeMessageCharacters)
+                throw new InvalidOperationException("The Ruffle game response exceeded the safety limit.");
+            JObject response = JObject.Parse(responseText);
+            if (response["ok"]?.Value<bool>() != true)
+                throw new InvalidOperationException(response["error"]?.Value<string>() ?? "The Ruffle game callback failed.");
+            JToken value = response["value"];
+            if (value != null && value.Type == JTokenType.String)
+                return new JValue(NormalizeActionScriptJson(value.Value<string>()));
+            return value;
+        }
+
+        /// <summary>
+        /// Ruffle's ActionScript JSON.stringify writes integral Numbers as
+        /// "1493773624.0" where Flash Player writes "1493773624". Game models
+        /// and legacy bot code deserialize those strings into int/long fields,
+        /// so rewrite integral floats to the Flash form. getGameObject
+        /// stringifies any value, so a bare integral number ("-0.0") is
+        /// rewritten too. Quoted strings, non-integral numbers, and non-JSON
+        /// text are returned unchanged.
+        /// </summary>
+        internal static string NormalizeActionScriptJson(string text)
+        {
+            if (string.IsNullOrEmpty(text) || text.IndexOf(".0", StringComparison.Ordinal) < 0)
+                return text;
+            int start = 0;
+            while (start < text.Length && char.IsWhiteSpace(text[start]))
+                start++;
+            if (start == text.Length)
+                return text;
+            if (text[start] == '-' || (text[start] >= '0' && text[start] <= '9'))
+                return NormalizeActionScriptNumber(text);
+            if (text[start] != '{' && text[start] != '[')
+                return text;
+
+            JContainer root;
+            try
+            {
+                using (JsonTextReader reader = new JsonTextReader(new StringReader(text)))
+                {
+                    reader.DateParseHandling = DateParseHandling.None;
+                    reader.FloatParseHandling = FloatParseHandling.Double;
+                    root = JToken.ReadFrom(reader) as JContainer;
+                    if (root == null || reader.Read())
+                        return text;
+                }
+            }
+            catch (JsonException)
+            {
+                return text;
+            }
+
+            bool changed = false;
+            foreach (JValue number in root.DescendantsAndSelf().OfType<JValue>().Where(item => item.Type == JTokenType.Float).ToList())
+            {
+                double candidate = (double)number.Value;
+                if (candidate == Math.Floor(candidate)
+                    && Math.Abs(candidate) <= 9007199254740992d
+                    && !double.IsInfinity(candidate))
+                {
+                    number.Value = (long)candidate;
+                    changed = true;
+                }
+            }
+            return changed ? root.ToString(Formatting.None) : text;
+        }
+
+        private static string NormalizeActionScriptNumber(string text)
+        {
+            try
+            {
+                using (JsonTextReader reader = new JsonTextReader(new StringReader(text)))
+                {
+                    reader.DateParseHandling = DateParseHandling.None;
+                    reader.FloatParseHandling = FloatParseHandling.Double;
+                    if (!reader.Read() || reader.TokenType != JsonToken.Float || !(reader.Value is double))
+                        return text;
+                    double candidate = (double)reader.Value;
+                    if (reader.Read())
+                        return text;
+                    if (double.IsNaN(candidate)
+                        || double.IsInfinity(candidate)
+                        || candidate != Math.Floor(candidate)
+                        || Math.Abs(candidate) > 9007199254740992d)
+                    {
+                        return text;
+                    }
+                    return ((long)candidate).ToString(CultureInfo.InvariantCulture);
+                }
+            }
+            catch (JsonException)
+            {
+                return text;
             }
         }
 
@@ -692,7 +973,26 @@ namespace Grimoire.Clients
         {
             FlashError?.Invoke(null, exception, function, args);
             Flash.NotifyFlashError(null, exception, function, args);
-            StartupDiagnostics.RecordException("Ruffle engine", exception, false);
+            // Callers poll while the game is still loading; that is expected
+            // and must not produce a crash report per call.
+            if (exception is RuffleNotReadyException)
+                StartupDiagnostics.RecordWarning("Ruffle engine", exception);
+            else
+                StartupDiagnostics.RecordException("Ruffle engine", exception, false);
+        }
+
+        // Shared with NativeRuffleFlashBridge. Smoke tests match the type name.
+        internal sealed class RuffleNotReadyException : InvalidOperationException
+        {
+            public RuffleNotReadyException()
+                : base("Ruffle is not ready yet.")
+            {
+            }
+
+            public RuffleNotReadyException(string message)
+                : base(message)
+            {
+            }
         }
 
         private void ThrowIfDisposed()
@@ -723,9 +1023,12 @@ namespace Grimoire.Clients
 
             disposed = true;
             navigationReady = false;
-            ClearQueuedHostCallbacks();
-            localHost?.Dispose();
-            localHost = null;
+            bridgeConnected = false;
+            // Worker threads may still be waiting on the page; release them
+            // now instead of at their timeout.
+            FailPendingCalls(new ObjectDisposedException(nameof(RuffleFlashBridge)));
+            hostCallbacks.Close();
+            DetachLocalHost();
             if (sharedFrame != null)
             {
                 sharedFrame.Failed -= SharedFrame_Failed;
@@ -742,13 +1045,6 @@ namespace Grimoire.Clients
                 {
                     webView.CoreWebView2.NavigationStarting -= CoreWebView2_NavigationStarting;
                     webView.CoreWebView2.ProcessFailed -= CoreWebView2_ProcessFailed;
-                    try
-                    {
-                        webView.CoreWebView2.RemoveHostObjectFromScript("grimoire");
-                    }
-                    catch
-                    {
-                    }
                 }
                 webView.NavigationCompleted -= WebView_NavigationCompleted;
                 webView.Dispose();
@@ -782,22 +1078,11 @@ namespace Grimoire.Clients
             }
         }
 
-        private sealed class QueuedHostCallback
-        {
-            public QueuedHostCallback(string function, string firstArgument, object[] arguments)
-            {
-                Function = function;
-                FirstArgument = firstArgument;
-                Arguments = arguments ?? Array.Empty<object>();
-            }
-
-            public string Function { get; }
-
-            public string FirstArgument { get; }
-
-            public object[] Arguments { get; }
-        }
-
+        // Still handed to IRuffleFrameHost, whose contract requires a host
+        // object for shared frames. The page itself no longer calls it: a
+        // synchronous host-object call while the UI thread is blocked on the
+        // bridge socket would deadlock. All page traffic uses the socket or
+        // the synchronous XHR route.
         [ComVisible(true)]
         [ClassInterface(ClassInterfaceType.AutoDual)]
         public sealed class RuffleHostObject

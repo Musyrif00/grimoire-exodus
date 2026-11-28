@@ -12,14 +12,207 @@
     "use strict";
     const grimoireBase = "__BASE_URL__";
     const socketBase = grimoireBase.replace("http://", "ws://");
-    const host = () => window.chrome.webview.hostObjects.sync.grimoire;
+
+    // Host channel. Grimoire blocks its calling thread (often the UI
+    // thread) until this page answers, so nothing here may wait on the
+    // host synchronously except the dedicated XHR route below, which the
+    // local host answers off the UI thread.
+    //   host -> page: {"id":n,"type":"call","name":..,"args":[..]}
+    //   page -> host: {"id":n,"type":"result","ok":true,"value":..}
+    //                 {"id":n,"type":"result","ok":false,"error":".."}
+    //   page -> host: {"type":"ext","name":..,"args":"<JSON array>"}
+    const bridgeUrl = socketBase + "bridge";
+    const maximumBridgeBytes = 4 * 1024 * 1024;
+    const maximumQueuedHostMessages = 1024;
+    const maximumConnectAttempts = 40;
+    const pendingHostMessages = [];
+    let bridgeSocket = null;
+    let bridgeOpen = false;
+    let bridgeEverOpened = false;
+    let bridgeConnectAttempts = 0;
+    let droppedHostMessages = 0;
+
+    const fitsBridgeLimit = text => {
+      if (text.length * 3 <= maximumBridgeBytes) {
+        return true;
+      }
+      if (text.length > maximumBridgeBytes) {
+        return false;
+      }
+      return new TextEncoder().encode(text).length <= maximumBridgeBytes;
+    };
+
+    // Drops are reported to the host once the bridge is open.
+    const reportDroppedHostMessages = () => {
+      if (!bridgeOpen || droppedHostMessages === 0) {
+        return;
+      }
+      const dropped = droppedHostMessages;
+      droppedHostMessages = 0;
+      try {
+        bridgeSocket.send(JSON.stringify({ type: "ext", name: "bridgeDropped", args: JSON.stringify([dropped]) }));
+      } catch (_) {
+      }
+    };
+
+    const dropHostMessage = () => {
+      droppedHostMessages++;
+      reportDroppedHostMessages();
+    };
+
+    const sendToHost = text => {
+      if (!fitsBridgeLimit(text)) {
+        dropHostMessage();
+        return;
+      }
+      if (bridgeOpen) {
+        try {
+          bridgeSocket.send(text);
+        } catch (_) {
+          dropHostMessage();
+        }
+        return;
+      }
+      // Bounded and ordered until the socket opens.
+      if (pendingHostMessages.length >= maximumQueuedHostMessages) {
+        dropHostMessage();
+        return;
+      }
+      pendingHostMessages.push(text);
+    };
+
+    const postToHost = (name, args) => {
+      let encoded;
+      try {
+        encoded = JSON.stringify(args);
+      } catch (_) {
+        dropHostMessage();
+        return;
+      }
+      sendToHost(JSON.stringify({ type: "ext", name, args: encoded }));
+    };
+
+    // Return-bearing ActionScript calls need their value in the same
+    // ActionScript stack, so they use a synchronous request instead of
+    // the fire-and-forget socket.
+    const callHostSync = (name, args) => {
+      try {
+        const request = new XMLHttpRequest();
+        request.open("POST", grimoireBase + "bridge-sync/" + name, false);
+        request.setRequestHeader("Content-Type", "application/json; charset=utf-8");
+        request.send(JSON.stringify(args));
+        if (request.status !== 200) {
+          return null;
+        }
+        const response = JSON.parse(request.responseText);
+        return response && response.ok === true && response.value !== undefined ? response.value : null;
+      } catch (_) {
+        return null;
+      }
+    };
+
+    const invokeFromHost = (name, args) => {
+      try {
+        const invoke = window.grimoireInvoke;
+        const outcome = typeof invoke === "function" ? invoke(name, Array.isArray(args) ? args : []) : null;
+        if (outcome && outcome.ok === true) {
+          return { ok: true, value: outcome.value === undefined ? null : outcome.value };
+        }
+        return {
+          ok: false,
+          error: outcome && typeof outcome.error === "string" ? outcome.error : "The game callback failed."
+        };
+      } catch (_) {
+        return { ok: false, error: "The game callback failed." };
+      }
+    };
+
+    const answerHost = data => {
+      if (typeof data !== "string") {
+        return;
+      }
+      let message;
+      try {
+        message = JSON.parse(data);
+      } catch (_) {
+        return;
+      }
+      if (!message || message.type !== "call" || typeof message.id !== "number" || typeof message.name !== "string") {
+        return;
+      }
+      const outcome = invokeFromHost(message.name, message.args);
+      let reply;
+      try {
+        reply = outcome.ok
+          ? JSON.stringify({ id: message.id, type: "result", ok: true, value: outcome.value })
+          : JSON.stringify({ id: message.id, type: "result", ok: false, error: outcome.error });
+      } catch (_) {
+        reply = null;
+      }
+      if (reply === null || !fitsBridgeLimit(reply)) {
+        reply = JSON.stringify({
+          id: message.id,
+          type: "result",
+          ok: false,
+          error: "The game response exceeded the safety limit."
+        });
+      }
+      if (bridgeOpen) {
+        try {
+          bridgeSocket.send(reply);
+        } catch (_) {
+        }
+      }
+    };
+
+    const connectBridge = () => {
+      let socket;
+      try {
+        socket = new WebSocket(bridgeUrl);
+      } catch (_) {
+        return;
+      }
+      bridgeSocket = socket;
+      socket.onopen = () => {
+        bridgeOpen = true;
+        bridgeEverOpened = true;
+        while (pendingHostMessages.length > 0) {
+          try {
+            socket.send(pendingHostMessages.shift());
+          } catch (_) {
+            droppedHostMessages++;
+          }
+        }
+        reportDroppedHostMessages();
+      };
+      socket.onmessage = event => answerHost(event.data);
+      socket.onclose = () => {
+        bridgeOpen = false;
+        bridgeSocket = null;
+        // Retry only a connection that never opened (for example while the
+        // host still releases a previous page's socket). An established
+        // bridge that closes is not reopened; the host treats the client as
+        // no longer ready.
+        if (!bridgeEverOpened && ++bridgeConnectAttempts < maximumConnectAttempts) {
+          setTimeout(connectBridge, 250);
+        }
+      };
+    };
+    connectBridge();
+
     const outboundCalls = [
       "progress", "modifyServers", "disconnect", "openWebsite",
       "packetFromClient", "packetFromServer", "xtPacket", "packet",
       "ping", "loadError", "chatCommand", "debug", "pext"
     ];
+    const synchronousOutboundCalls = new Set(["modifyServers"]);
     for (const name of outboundCalls) {
-      window[name] = (...args) => host().Dispatch(name, JSON.stringify(args));
+      window[name] = synchronousOutboundCalls.has(name)
+        ? (...args) => callHostSync(name, args)
+        : (...args) => {
+          postToHost(name, args);
+          return null;
+        };
     }
 
     window.RufflePlayer = window.RufflePlayer || {};
@@ -39,19 +232,17 @@
     };
 
     let grimoirePlayer = null;
-    window.grimoireInvoke = envelopeJson => {
+    // Runs one host call synchronously inside ActionScript and returns
+    // {ok, value} or {ok: false, error}.
+    window.grimoireInvoke = (name, args) => {
       try {
         if (!grimoirePlayer) {
-          return JSON.stringify({ ok: false, error: "Ruffle is not ready." });
+          return { ok: false, error: "Ruffle is not ready." };
         }
-        const envelope = JSON.parse(envelopeJson);
-        const value = grimoirePlayer.ruffle().callExternalInterface(
-          envelope.name,
-          ...(Array.isArray(envelope.args) ? envelope.args : [])
-        );
-        return JSON.stringify({ ok: true, value: value === undefined ? null : value });
+        const value = grimoirePlayer.ruffle().callExternalInterface(name, ...args);
+        return { ok: true, value: value === undefined ? null : value };
       } catch (_) {
-        return JSON.stringify({ ok: false, error: "The game callback failed." });
+        return { ok: false, error: "The game callback failed." };
       }
     };
 
@@ -78,9 +269,9 @@
             grimoireBase + "game/$1"
           ]]
         });
-        host().Dispatch("bridgeReady", "[]");
+        postToHost("bridgeReady", []);
       } catch (_) {
-        host().Dispatch("loadError", JSON.stringify(["Ruffle could not initialize the AQW client."]));
+        postToHost("loadError", ["Ruffle could not initialize the AQW client."]);
       }
     });
   </script>

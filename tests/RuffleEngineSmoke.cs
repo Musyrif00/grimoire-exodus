@@ -292,6 +292,10 @@ internal static class RuffleEngineSmoke
             true,
             (bool)requiresDeferred.Invoke(null, new object[] { "packetFromClient" }),
             "deferred client packet callback");
+        AssertEqual(
+            false,
+            (bool)requiresDeferred.Invoke(null, new object[] { "bridgeDropped" }),
+            "bridge drop report");
     }
 
     private static void TestBridgeResultConversion(Assembly assembly)
@@ -328,6 +332,82 @@ internal static class RuffleEngineSmoke
         object jsonString = parse.Invoke(null, new object[] { "\"{\\\"value\\\":9}\"" });
         dictionary = serialized.Invoke(null, new object[] { jsonString, dictionaryType });
         AssertEqual(9, ((System.Collections.Generic.IDictionary<string, int>)dictionary)["value"], "JSON-string bridge result");
+
+        // Ruffle's AS3 JSON.stringify writes integral Numbers with ".0";
+        // Flash Player does not, and game models bind them to int fields.
+        MethodInfo normalize = bridgeType.GetMethod("NormalizeActionScriptJson", BindingFlags.Static | BindingFlags.NonPublic);
+        AssertEqual(
+            "[{\"CharItemID\":1493773624,\"sName\":\"v1.0\",\"x\":12.5,\"n\":[3,0]}]",
+            (string)normalize.Invoke(null, new object[] { "[{\"CharItemID\":1493773624.0,\"sName\":\"v1.0\",\"x\":12.5,\"n\":[3.0,-0.0]}]" }),
+            "Ruffle integral float normalization");
+        AssertEqual(
+            "{\"ok\":1,\"when\":\"2026-11-27T20:00:00Z\"}",
+            (string)normalize.Invoke(null, new object[] { "{\"ok\":1.0,\"when\":\"2026-11-27T20:00:00Z\"}" }),
+            "date-like strings survive normalization");
+        AssertEqual("\"v1.0\"", (string)normalize.Invoke(null, new object[] { "\"v1.0\"" }), "non-container JSON is untouched");
+        AssertEqual("level 1.0", (string)normalize.Invoke(null, new object[] { "level 1.0" }), "plain text is untouched");
+        AssertEqual("[1.0", (string)normalize.Invoke(null, new object[] { "[1.0" }), "malformed JSON is untouched");
+        // getGameObject stringifies any value, including a bare Number.
+        AssertEqual("1493773624", (string)normalize.Invoke(null, new object[] { "1493773624.0" }), "bare integral number");
+        AssertEqual("0", (string)normalize.Invoke(null, new object[] { "-0.0" }), "bare negative zero");
+        AssertEqual("-42", (string)normalize.Invoke(null, new object[] { "-42.0" }), "bare negative integral number");
+        AssertEqual("12.5", (string)normalize.Invoke(null, new object[] { "12.5" }), "bare non-integral number is untouched");
+        AssertEqual("1.0 apples", (string)normalize.Invoke(null, new object[] { "1.0 apples" }), "number-like text is untouched");
+        AssertEqual("\"1.0\"", (string)normalize.Invoke(null, new object[] { "\"1.0\"" }), "quoted number string is untouched");
+
+        MethodInfo parseResponse = bridgeType.GetMethod("ParseInvocationResponse", BindingFlags.Static | BindingFlags.NonPublic);
+        object normalizedValue = parseResponse.Invoke(null, new object[]
+        {
+            "{\"id\":7,\"type\":\"result\",\"ok\":true,\"value\":\"{\\\"value\\\":9.0}\"}"
+        });
+        dictionary = serialized.Invoke(null, new object[] { normalizedValue, dictionaryType });
+        AssertEqual(9, ((System.Collections.Generic.IDictionary<string, int>)dictionary)["value"], "normalized JSON-string bridge result");
+        object bareNumber = parseResponse.Invoke(null, new object[]
+        {
+            "{\"id\":8,\"type\":\"result\",\"ok\":true,\"value\":\"1493773624.0\"}"
+        });
+        AssertEqual("1493773624", (string)direct.Invoke(null, new object[] { bareNumber, typeof(string) }), "normalized bare-number bridge result");
+        try
+        {
+            parseResponse.Invoke(null, new object[] { "{\"id\":9,\"type\":\"result\",\"ok\":false,\"error\":\"stub failure\"}" });
+            throw new InvalidOperationException("A failed bridge result was accepted.");
+        }
+        catch (TargetInvocationException exception)
+        {
+            if (!(exception.InnerException is InvalidOperationException) || exception.InnerException.Message != "stub failure")
+                throw;
+        }
+
+        TestBridgeEnvelope(bridgeType);
+    }
+
+    private static void TestBridgeEnvelope(Type bridgeType)
+    {
+        MethodInfo read = bridgeType.GetMethod("TryReadBridgeEnvelope", BindingFlags.Static | BindingFlags.NonPublic);
+        object[] arguments = { "{\"id\":12,\"type\":\"result\",\"ok\":true,\"value\":[1,2,3]}", null, 0L, null, null };
+        AssertEqual(true, (bool)read.Invoke(null, arguments), "result envelope");
+        AssertEqual("result", (string)arguments[1], "result envelope type");
+        AssertEqual(12L, (long)arguments[2], "result envelope id");
+
+        arguments = new object[] { "{\"type\":\"ext\",\"name\":\"packetFromServer\",\"args\":\"[\\\"x\\\"]\"}", null, 0L, null, null };
+        AssertEqual(true, (bool)read.Invoke(null, arguments), "ext envelope");
+        AssertEqual("packetFromServer", (string)arguments[3], "ext envelope name");
+        AssertEqual("[\"x\"]", (string)arguments[4], "ext envelope arguments");
+
+        foreach (string invalid in new[]
+        {
+            "[]",
+            "not json",
+            "{\"type\":\"result\",\"ok\":true}",
+            "{\"type\":\"ext\",\"args\":\"[]\"}",
+            "{\"type\":\"ext\",\"name\":7}",
+            "{\"type\":\"call\",\"id\":1,\"name\":\"x\"}",
+            "{\"type\":\"result\",\"id\":\"1\"}"
+        })
+        {
+            arguments = new object[] { invalid, null, 0L, null, null };
+            AssertEqual(false, (bool)read.Invoke(null, arguments), "invalid bridge envelope " + invalid);
+        }
     }
 
     private static void TestSessionProgressIsolation(Assembly assembly)
