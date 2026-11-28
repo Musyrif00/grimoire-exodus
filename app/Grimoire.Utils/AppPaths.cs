@@ -56,6 +56,13 @@ namespace Grimoire.Utils
 
         public static string ModernUiWebViewDataDirectory => GetUserDirectory("Modern UI WebView2");
 
+        /// <summary>
+        /// Engine-owned state of the native Ruffle build (slots, engine
+        /// configuration, cache, and SharedObjects). Created on first use by
+        /// the engine slot, never beside the executable.
+        /// </summary>
+        public static string NativeRuffleDataDirectory => Path.Combine(DataDirectory, "Native Ruffle");
+
         private static string GetExternalBotsDirectory()
         {
             string documents = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);

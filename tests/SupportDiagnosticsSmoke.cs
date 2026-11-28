@@ -72,6 +72,16 @@ internal static class SupportDiagnosticsSmoke
             Require(!report.Contains("OLD-DIAGNOSTIC"), "An expired diagnostic was included.");
             Require(!report.Contains("UNRELATED"), "An unrelated file was included.");
             Require(report.Length <= SupportDiagnostics.MaximumReportCharacters, "The report exceeded its bound.");
+            Require(report.Contains("Selected game engine: "), "The engine line is missing.");
+            Require(
+                SupportDiagnostics.DescribeGameEngine(true, "FlashActiveX") == "native Ruffle (grimcodex v1.1.0)",
+                "The Ruffle build must report the native engine regardless of the shared engine preference.");
+            Require(
+                SupportDiagnostics.DescribeGameEngine(false, "Ruffle") == "Ruffle",
+                "The Flash build must keep reporting the selected engine preference.");
+            Require(
+                SupportDiagnostics.DescribeGameEngine(false, null) == "Unknown",
+                "An unreadable engine preference must be reported as Unknown.");
 
             Console.WriteLine("Support diagnostics privacy and bounds passed.");
             return 0;

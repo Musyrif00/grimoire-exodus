@@ -3,6 +3,7 @@ using DarkUI.Controls;
 using DarkUI.Forms;
 using Grimoire.Botting;
 using Grimoire.Clients;
+using Grimoire.Clients.NativeRuffle;
 using Grimoire.Game;
 using Grimoire.Game.Data;
 using Grimoire.Networking;
@@ -32,6 +33,9 @@ namespace Grimoire.UI
         private static readonly Color QuickBotBackgroundColor = Color.FromArgb(36, 40, 50);
         private static readonly Color QuickBotHoverColor = Color.FromArgb(57, 48, 68);
         private const string QuickBotButtonText = "Quick Load";
+        // Each engine gets a 2 s graceful window before its job is terminated;
+        // the margin lets the parallel terminations complete before exit.
+        private const int NativeRuffleShutdownWaitMilliseconds = 2500;
 
         private IContainer components;
 
@@ -415,9 +419,9 @@ namespace Grimoire.UI
         private void ApplyBranding()
         {
             Color accentPurple = Color.MediumPurple;
-            Text = "Grimoire Exodus";
-            nTray.Text = "Grimoire Exodus";
-            Icon = (Icon)global::Properties.Resources.GrimoireIcon.Clone();
+            Text = BuildVariant.ProductName;
+            nTray.Text = BuildVariant.ProductName;
+            Icon =(Icon)global::Properties.Resources.GrimoireIcon.Clone();
             nTray.Icon = (Icon)global::Properties.Resources.GrimoireIcon.Clone();
             MenuStrip1.Renderer = new PurpleMenuRenderer();
             MenuStrip1.ForeColor = accentPurple;
@@ -1225,7 +1229,7 @@ namespace Grimoire.UI
                     ShowHome();
                 }
             }, failures);
-            RunStartupStage("Flash", InitializeGame, failures);
+            RunStartupStage(BuildVariant.IsNativeRuffle ? "Native Ruffle" : "Flash", InitializeGame, failures);
             ClientSession proxySession = clientSessions.ActiveSession;
             bool proxyReady = RunStartupStage("Proxy handlers", delegate
             {
@@ -1286,11 +1290,21 @@ namespace Grimoire.UI
             Program.CheckVersion();
             SetDRM(Root.Instance, !enableCapture);
             BeginInvoke(new Action(ShowCrashRecovery));
-            await CheckForApplicationUpdateAsync();
+            // The update feed carries only the Flash payload, so the Ruffle
+            // build never checks, downloads, or restarts to update.
+            if (!BuildVariant.IsNativeRuffle)
+                await CheckForApplicationUpdateAsync();
         }
 
         public async Task<UpdateRelease> CheckForApplicationUpdateAsync(bool suppressErrors = true)
         {
+            if (BuildVariant.IsNativeRuffle)
+            {
+                if (!suppressErrors)
+                    throw new InvalidOperationException(BuildVariant.UpdatesUnavailableMessage);
+                return null;
+            }
+
             try
             {
                 UpdateRelease release = await UpdateService.CheckForUpdateAsync(updateCancellation.Token);
@@ -1336,6 +1350,12 @@ namespace Grimoire.UI
         {
             if (release == null)
                 throw new ArgumentNullException(nameof(release));
+            if (BuildVariant.IsNativeRuffle)
+            {
+                // No Ruffle-build update entry point is offered; this guards
+                // against installing the Flash payload over the Ruffle build.
+                return false;
+            }
             if (release.Version == UpdateService.CurrentVersion)
             {
                 DarkMessageBox.Show(
@@ -1892,6 +1912,16 @@ namespace Grimoire.UI
                 Game = null;
                 Flash.flash = null;
             });
+            if (BuildVariant.IsNativeRuffle)
+            {
+                // Disposing the sessions asked every engine to exit; wait for all
+                // of them together within one bound so SharedObjects can flush.
+                // Any engine still running is killed by its job when Grimoire exits.
+                RunShutdownStep("Native Ruffle engines", delegate
+                {
+                    NativeRuffleFlashBridge.WaitForPendingShutdowns(NativeRuffleShutdownWaitMilliseconds);
+                });
+            }
             RunShutdownStep("Tray icon", delegate
             {
                 nTray.Visible = false;
@@ -2927,8 +2957,8 @@ namespace Grimoire.UI
             string displayName = string.IsNullOrWhiteSpace(botName) ? "Untitled Bot" : botName.Trim();
             displayName = displayName.Replace("\r", " ").Replace("\n", " ");
             Text = isRunning
-                ? $"Grimoire Exodus - Running: {displayName}"
-                : "Grimoire Exodus";
+                ? $"{BuildVariant.ProductName} - Running: {displayName}"
+                : BuildVariant.ProductName;
         }
 
         private void nTray_MouseClick(object sender, MouseEventArgs e)

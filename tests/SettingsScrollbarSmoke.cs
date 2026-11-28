@@ -80,9 +80,56 @@ internal static class SettingsScrollbarSmoke
                 throw new InvalidOperationException("Unexpected Settings tab order: " + string.Join(", ", actual));
 
             TabPage version = tabs.TabPages.Cast<TabPage>().Single(page => page.Text == "Version");
-            if (FindControl<ComboBox>(version, "Grimoire Exodus version") == null)
-                throw new InvalidOperationException("The Version tab does not expose its release selector.");
+            if (!IsNativeRuffleBuild())
+            {
+                if (FindControl<ComboBox>(version, "Grimoire Exodus version") == null)
+                    throw new InvalidOperationException("The Version tab does not expose its release selector.");
+                return;
+            }
+
+            // Ruffle build: no release selector or update action; the notice
+            // replaces them, and the Flash-only engine and rendering controls
+            // are absent from Performance.
+            const string notice = "Updates are not available for the Ruffle build yet.";
+            if (FindControl<ComboBox>(version, "Grimoire Exodus version") != null)
+                throw new InvalidOperationException("The Ruffle build exposes the release selector.");
+            if (FindText(version, notice) == null)
+                throw new InvalidOperationException("The Ruffle build Version tab does not show the update notice.");
+            TabPage advanced = tabs.TabPages.Cast<TabPage>().Single(page => page.Text == "Advanced");
+            if (FindText(advanced, notice) == null || FindText(advanced, "Check now") != null)
+                throw new InvalidOperationException("The Ruffle build Advanced tab still offers an update action.");
+            if (FindText(advanced, "Use testing / experimental updates", true) != null)
+                throw new InvalidOperationException("The Ruffle build Advanced tab still offers the update channel.");
+            TabPage performance = tabs.TabPages.Cast<TabPage>().Single(page => page.Text == "Performance");
+            foreach (string flashOnly in new[] { "Game engine", "AQW engine", "Rendering", "Rendering profile", "Render quality" })
+            {
+                if (FindText(performance, flashOnly) != null)
+                    throw new InvalidOperationException("The Ruffle build Performance tab shows the Flash-only '" + flashOnly + "' control.");
+            }
+            if (FindText(performance, "Frame rate") == null)
+                throw new InvalidOperationException("The Ruffle build Performance tab lost its frame-rate settings.");
         }
+    }
+
+    private static bool IsNativeRuffleBuild()
+    {
+        Type variant = typeof(Grimoire.UI.Root).Assembly.GetType("Grimoire.BuildVariant", true);
+        FieldInfo marker = variant.GetField("NativeRuffle", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+        return marker != null && marker.IsLiteral && Equals(marker.GetRawConstantValue(), true);
+    }
+
+    private static Control FindText(Control root, string text, bool prefix = false)
+    {
+        foreach (Control control in root.Controls)
+        {
+            string value = control.Text ?? string.Empty;
+            if (prefix ? value.StartsWith(text, StringComparison.Ordinal) : string.Equals(value, text, StringComparison.Ordinal))
+                return control;
+            Control match = FindText(control, text, prefix);
+            if (match != null)
+                return match;
+        }
+        return null;
     }
 
     private static void VerifyScenario(

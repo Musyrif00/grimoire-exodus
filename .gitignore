@@ -37,6 +37,8 @@ website/worker/**/.wrangler-dist/
 app/Runtime/Flash/Flash.ocx
 app/Runtime/Ruffle/*
 !app/Runtime/Ruffle/README.md
+app/Runtime/RuffleNative/*
+!app/Runtime/RuffleNative/README.md
 installer/obj/
 dist/
 

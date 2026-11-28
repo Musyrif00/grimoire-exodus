@@ -9,6 +9,8 @@ param(
     [string]$Part = "patch",
     [string]$Name = "ExodusPlugin",
     [string]$OutputDirectory,
+    [ValidateSet("Flash", "Ruffle")]
+    [string]$Variant = "Flash",
     [switch]$NoRestore
 )
 
@@ -19,6 +21,7 @@ $script:AssemblyInfoPath = Join-Path $script:RootDirectory "app\Properties\Assem
 $script:UpdaterAssemblyInfoPath = Join-Path $script:RootDirectory "app\Grimoire.Updater\Properties\AssemblyInfo.cs"
 $script:ProjectPath = Join-Path $script:RootDirectory "app\Grimoire.csproj"
 $script:ManifestPath = Join-Path $script:RootDirectory "app\Grimoire.manifest"
+$script:NativeRuffleManifestPath = Join-Path $script:RootDirectory "app\Grimoire.NativeRuffle.manifest"
 $script:ProgramPath = Join-Path $script:RootDirectory "app\Grimoire\Program.cs"
 $script:FlashRuntimeUrl = "https://github.com/darktohka/clean-flash-builds/releases/download/v1.54/ChineseFlash-Patched-Win-34.0.0.376.7z"
 $script:FlashArchiveHash = "19A8D1036110AF024DC877CA96A9184835C3E944FB14CA8D509662F00BF1BD31"
@@ -36,6 +39,17 @@ $script:RuffleRuntimeFiles = [ordered]@{
     "LICENSE_APACHE" = "62C7A1E35F56406896D7AA7CA52D0CC0D272AC022B5D2796E7D6905DB8A3636A"
     "LICENSE_MIT" = "4DE9338A7879C68E911742A7D691F0797FF1EF8D8A6FB978B0C711E258FE959C"
 }
+$script:NativeRuffleTag = "v1.1.0"
+$script:NativeRuffleCommit = "e769d8fa2eb51d2d38f9ca9d3ec6bedc4db6f7e9"
+$script:NativeRuffleArchiveUrl = "https://github.com/zsxbb/grimcodex-ruffle/releases/download/v1.1.0/grimcodex-engine.zip"
+$script:NativeRuffleArchiveHash = "1DE733F2694D30E4DA7206801EA665A40F17885314BBB1DE6E58F7EFCE815D40"
+$script:NativeRuffleExeName = "grimcodex-engine.exe"
+$script:NativeRuffleExeHash = "2C18C50991D7ED41D93B88C8C89F25D3AF8C3A6ED8D206BBD209779F48A2A26D"
+$script:NativeRuffleLicenseUrl = "https://raw.githubusercontent.com/zsxbb/grimcodex-ruffle/e769d8fa2eb51d2d38f9ca9d3ec6bedc4db6f7e9/engine/LICENSE"
+$script:NativeRuffleLicenseHash = "3972DC9744F6499F0F9B2DBF76696F2AE7AD8AF9B23DDE66D6AF86C9DFB36986"
+$script:NativeRuffleUpstreamLicenseUrl = "https://raw.githubusercontent.com/zsxbb/grimcodex-ruffle/e769d8fa2eb51d2d38f9ca9d3ec6bedc4db6f7e9/engine/ruffle/LICENSE.md"
+$script:NativeRuffleUpstreamLicenseHash = "E39A2FA3DFD7238F0924F568FABB659EE1A9D95EA6460DBAE4BC9B67017A1C71"
+$script:NativeRuffleRuntimePath = Join-Path $script:RootDirectory "app\Runtime\RuffleNative"
 $script:DesktopSwfPath = Join-Path $script:RootDirectory "game-client\grimoire-exodus.swf"
 $script:DesktopSwfHash = "39E5689398AF0DB32854BB55F281683A8B0B0E085817D91102A54C0186762BE6"
 $script:WixUrl = "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip"
@@ -78,6 +92,7 @@ function Show-ExodusHelp {
     Write-Host "  .\exodus.ps1 build -Configuration Debug"
     Write-Host "  .\exodus.ps1 build -Configuration Release"
     Write-Host "  .\exodus.ps1 build -Configuration All"
+    Write-Host "  .\exodus.ps1 build -Configuration Debug -Variant Ruffle"
     Write-Host "  .\exodus.ps1 dev"
     Write-Host "  .\exodus.ps1 runtime"
     Write-Host "  .\exodus.ps1 installer"
@@ -94,6 +109,14 @@ function Show-ExodusManual {
     Write-Host "      Grimoire Exodus.exe; its legacy Grimoire assembly identity is kept"
     Write-Host "      internally for binary compatibility."
     Write-Host ""
+    Write-Host "  -Variant Flash|Ruffle"
+    Write-Host "      Select the desktop build for build, dev, and runtime. Flash (default)"
+    Write-Host "      produces app\bin\<Config>\Grimoire Exodus.exe with Flash.ocx and the"
+    Write-Host "      web Ruffle runtime. Ruffle produces app\bin\<Config>-Ruffle\"
+    Write-Host "      Grimoire Exodus Ruffle.exe with only the pinned native Ruffle engine"
+    Write-Host "      in RuffleNative\ (no Flash.ocx and no web Ruffle runtime). The"
+    Write-Host "      installer does not support the Ruffle variant yet."
+    Write-Host ""
     Write-Host "  -NoRestore"
     Write-Host "      Skip NuGet package restore when dependencies are already available."
     Write-Host ""
@@ -101,6 +124,8 @@ function Show-ExodusManual {
     Write-Host "      Downloads the pinned 32-bit Flash ActiveX runtime, verifies the"
     Write-Host "      archive and OCX SHA-256 hashes, and stages it for registration-free"
     Write-Host "      activation. Normal build and installer commands do this automatically."
+    Write-Host "      With -Variant Ruffle it instead fetches only the pinned grimcodex"
+    Write-Host "      native engine, its licenses, and SOURCE.txt into app\Runtime\RuffleNative."
     Write-Host ""
     Write-Host "  installer"
     Write-Host "      Produces dist\Grimoire-Exodus-Setup-<version>.msi. WiX 3.14.1 is"
@@ -288,6 +313,188 @@ function Get-BundledRuffleRuntime {
     return $script:RuffleRuntimePath
 }
 
+function Get-NativeRuffleSourceText {
+    $lines = @(
+        "grimcodex-engine.exe is GPL-3.0 software (see LICENSE; upstream Ruffle notices in LICENSE-RUFFLE.md).",
+        "Corresponding source: https://github.com/zsxbb/grimcodex-ruffle",
+        "Tag: $($script:NativeRuffleTag)",
+        "Commit: $($script:NativeRuffleCommit)",
+        "Build: engine/ruffle via build.ps1 -Profile dist -UsePgo (Rust 1.99.0, engine/pgo/aqw.profdata.zip)",
+        "Archive SHA-256: $($script:NativeRuffleArchiveHash)",
+        "Executable SHA-256: $($script:NativeRuffleExeHash)"
+    )
+    return (($lines -join "`r`n") + "`r`n")
+}
+
+function Get-NativeRuffleSourceHash {
+    $bytes = [Text.Encoding]::ASCII.GetBytes((Get-NativeRuffleSourceText))
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        return ([BitConverter]::ToString($sha.ComputeHash($bytes)) -replace "-", "")
+    }
+    finally {
+        $sha.Dispose()
+    }
+}
+
+function Get-NativeRuffleRuntimeFiles {
+    return [ordered]@{
+        $script:NativeRuffleExeName = $script:NativeRuffleExeHash
+        "LICENSE" = $script:NativeRuffleLicenseHash
+        "LICENSE-RUFFLE.md" = $script:NativeRuffleUpstreamLicenseHash
+        "SOURCE.txt" = (Get-NativeRuffleSourceHash)
+    }
+}
+
+function Assert-SingleEntryArchive([string]$Path, [string]$ExpectedEntryName, [string]$Description) {
+    if (-not (Test-Path -LiteralPath $Path)) {
+        throw "$Description was not found: $Path"
+    }
+    if ([string]::IsNullOrEmpty($ExpectedEntryName) -or
+        $ExpectedEntryName.IndexOfAny([char[]]@('/', '\', ':')) -ge 0 -or
+        $ExpectedEntryName -eq "." -or $ExpectedEntryName -eq "..") {
+        throw "$Description expected entry name is not a plain file name: $ExpectedEntryName"
+    }
+
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::OpenRead($Path)
+    try {
+        $entries = @($archive.Entries)
+        if ($entries.Count -ne 1) {
+            throw "$Description must contain exactly one entry but contains $($entries.Count)."
+        }
+        $entryName = $entries[0].FullName
+        if ($entryName.IndexOfAny([char[]]@('/', '\', ':')) -ge 0 -or $entryName.Contains("..")) {
+            throw "$Description entry has a path component: $entryName"
+        }
+        if ($entryName -cne $ExpectedEntryName) {
+            throw "$Description entry is '$entryName' instead of '$ExpectedEntryName'."
+        }
+    }
+    finally {
+        $archive.Dispose()
+    }
+}
+
+function Assert-PeMachine([string]$Path, [int]$ExpectedMachine, [string]$Description) {
+    if (-not (Test-Path -LiteralPath $Path)) {
+        throw "$Description was not found: $Path"
+    }
+
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        $reader = New-Object IO.BinaryReader($stream)
+        if ($stream.Length -lt 0x40 -or $reader.ReadUInt16() -ne 0x5A4D) {
+            throw "$Description is not a PE image (missing MZ header)."
+        }
+        $stream.Position = 0x3C
+        $peOffset = $reader.ReadInt32()
+        if ($peOffset -lt 0x40 -or ($peOffset + 6) -gt $stream.Length) {
+            throw "$Description has an invalid PE header offset."
+        }
+        $stream.Position = $peOffset
+        if ($reader.ReadUInt32() -ne 0x00004550) {
+            throw "$Description is not a PE image (missing PE signature)."
+        }
+        $machine = [int]$reader.ReadUInt16()
+        if ($machine -ne $ExpectedMachine) {
+            throw ("$Description has PE machine 0x{0:X4}; expected 0x{1:X4}." -f $machine, $ExpectedMachine)
+        }
+    }
+    finally {
+        $stream.Dispose()
+    }
+}
+
+function Get-VerifiedCachedDownload([string]$Uri, [string]$FileName, [string]$ExpectedHash, [string]$Description) {
+    $cacheDirectory = Join-Path $script:RootDirectory ".tools\cache"
+    $path = Join-Path $cacheDirectory $FileName
+    if (Test-Path -LiteralPath $path) {
+        try {
+            Assert-FileHash $path $ExpectedHash $Description
+        }
+        catch {
+            Write-Host "Replacing an unverified cached $Description." -ForegroundColor Yellow
+            Remove-Item -LiteralPath $path -Force
+        }
+    }
+    if (-not (Test-Path -LiteralPath $path)) {
+        Invoke-VerifiedDownload $Uri $path $ExpectedHash $Description
+    }
+    return $path
+}
+
+function Get-NativeRuffleRuntime {
+    $runtimeFiles = Get-NativeRuffleRuntimeFiles
+    $runtimeReady = $true
+    foreach ($entry in $runtimeFiles.GetEnumerator()) {
+        try {
+            Assert-FileHash (Join-Path $script:NativeRuffleRuntimePath $entry.Key) $entry.Value "Native Ruffle file $($entry.Key)"
+        }
+        catch {
+            $runtimeReady = $false
+            break
+        }
+    }
+    if ($runtimeReady) {
+        Write-Host "Native Ruffle runtime: verified grimcodex $($script:NativeRuffleTag)" -ForegroundColor DarkGray
+        return $script:NativeRuffleRuntimePath
+    }
+
+    $archive = Get-VerifiedCachedDownload $script:NativeRuffleArchiveUrl "grimcodex-engine-$($script:NativeRuffleTag).zip" `
+        $script:NativeRuffleArchiveHash "native Ruffle engine archive"
+    $commitPrefix = $script:NativeRuffleCommit.Substring(0, 12)
+    $license = Get-VerifiedCachedDownload $script:NativeRuffleLicenseUrl "grimcodex-ruffle-$commitPrefix-LICENSE" `
+        $script:NativeRuffleLicenseHash "native Ruffle GPL-3.0 license"
+    $upstreamLicense = Get-VerifiedCachedDownload $script:NativeRuffleUpstreamLicenseUrl "grimcodex-ruffle-$commitPrefix-LICENSE-RUFFLE.md" `
+        $script:NativeRuffleUpstreamLicenseHash "native Ruffle upstream license"
+
+    Assert-SingleEntryArchive $archive $script:NativeRuffleExeName "Native Ruffle engine archive"
+
+    $temporaryRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
+    $extractDirectory = Join-Path $temporaryRoot ("grimoire-ruffle-native-" + [Guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $extractDirectory | Out-Null
+    try {
+        $extractedExe = Join-Path $extractDirectory $script:NativeRuffleExeName
+        $zip = [IO.Compression.ZipFile]::OpenRead($archive)
+        try {
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($zip.Entries[0], $extractedExe, $false)
+        }
+        finally {
+            $zip.Dispose()
+        }
+        Assert-FileHash $extractedExe $script:NativeRuffleExeHash "Extracted native Ruffle engine"
+        Assert-PeMachine $extractedExe 0x8664 "Extracted native Ruffle engine"
+
+        Copy-Item -LiteralPath $license -Destination (Join-Path $extractDirectory "LICENSE") -Force
+        Copy-Item -LiteralPath $upstreamLicense -Destination (Join-Path $extractDirectory "LICENSE-RUFFLE.md") -Force
+        [IO.File]::WriteAllText((Join-Path $extractDirectory "SOURCE.txt"), (Get-NativeRuffleSourceText), [Text.Encoding]::ASCII)
+
+        foreach ($entry in $runtimeFiles.GetEnumerator()) {
+            Assert-FileHash (Join-Path $extractDirectory $entry.Key) $entry.Value "Prepared native Ruffle file $($entry.Key)"
+        }
+
+        New-Item -ItemType Directory -Path $script:NativeRuffleRuntimePath -Force | Out-Null
+        foreach ($entry in $runtimeFiles.GetEnumerator()) {
+            $destination = Join-Path $script:NativeRuffleRuntimePath $entry.Key
+            Copy-Item -LiteralPath (Join-Path $extractDirectory $entry.Key) -Destination $destination -Force
+            Assert-FileHash $destination $entry.Value "Native Ruffle file $($entry.Key)"
+        }
+        Assert-PeMachine (Join-Path $script:NativeRuffleRuntimePath $script:NativeRuffleExeName) 0x8664 "Native Ruffle engine"
+    }
+    finally {
+        $resolvedExtractDirectory = [IO.Path]::GetFullPath($extractDirectory)
+        if ($resolvedExtractDirectory.StartsWith($temporaryRoot, [StringComparison]::OrdinalIgnoreCase) -and
+            (Test-Path -LiteralPath $resolvedExtractDirectory)) {
+            Remove-Item -LiteralPath $resolvedExtractDirectory -Recurse -Force
+        }
+    }
+
+    Write-Host "Native Ruffle runtime ready: grimcodex $($script:NativeRuffleTag)" -ForegroundColor Green
+    return $script:NativeRuffleRuntimePath
+}
+
 function Get-MSBuildPath {
     $programFilesX86 = [Environment]::GetFolderPath("ProgramFilesX86")
     $vswhere = Join-Path $programFilesX86 "Microsoft Visual Studio\Installer\vswhere.exe"
@@ -327,8 +534,24 @@ function Invoke-NuGetRestore([string]$MSBuild) {
     }
 }
 
-function Get-DefaultBuildOutputDirectory([string]$BuildConfiguration) {
-    return Join-Path $script:RootDirectory "app\bin\$BuildConfiguration"
+function Get-BuildVariantSuffix([string]$BuildVariant = "Flash") {
+    switch ($BuildVariant) {
+        "Flash" { return "" }
+        "Ruffle" { return "-Ruffle" }
+        default { throw "Unknown build variant: $BuildVariant" }
+    }
+}
+
+function Get-BrandedExecutableName([string]$BuildVariant = "Flash") {
+    switch ($BuildVariant) {
+        "Flash" { return "Grimoire Exodus.exe" }
+        "Ruffle" { return "Grimoire Exodus Ruffle.exe" }
+        default { throw "Unknown build variant: $BuildVariant" }
+    }
+}
+
+function Get-DefaultBuildOutputDirectory([string]$BuildConfiguration, [string]$BuildVariant = "Flash") {
+    return Join-Path $script:RootDirectory ("app\bin\$BuildConfiguration" + (Get-BuildVariantSuffix $BuildVariant))
 }
 
 function Assert-DefaultBuildOutputAvailable([string]$OutputDirectory) {
@@ -395,40 +618,100 @@ function Publish-DefaultBuildOutput([string]$StagingDirectory, [string]$OutputDi
     }
 }
 
-function Assert-CompleteBuildOutput([string]$OutputDirectory) {
-    $requiredFiles = @(
-        "Grimoire Exodus.exe",
-        "Grimoire.Updater.exe",
-        "Flash.ocx",
-        "grimoire-exodus.swf",
-        "Microsoft.Web.WebView2.Core.dll",
-        "Microsoft.Web.WebView2.WinForms.dll",
-        "Ruffle\ruffle.js",
-        "Ruffle\172de42e6619eac8f371.wasm",
-        "Ruffle\878d548199cddef07035.wasm",
-        "runtimes\win-x86\native\WebView2Loader.dll",
-        "Resources\Home\index.html",
-        "Resources\Ruffle\index.html"
-    )
-    foreach ($requiredFile in $requiredFiles) {
+function Get-BuildOutputContract([string]$BuildVariant = "Flash") {
+    switch ($BuildVariant) {
+        "Flash" {
+            return [pscustomobject]@{
+                RequiredFiles = @(
+                    "Grimoire Exodus.exe",
+                    "Grimoire.Updater.exe",
+                    "Flash.ocx",
+                    "grimoire-exodus.swf",
+                    "Microsoft.Web.WebView2.Core.dll",
+                    "Microsoft.Web.WebView2.WinForms.dll",
+                    "Ruffle\ruffle.js",
+                    "Ruffle\172de42e6619eac8f371.wasm",
+                    "Ruffle\878d548199cddef07035.wasm",
+                    "runtimes\win-x86\native\WebView2Loader.dll",
+                    "Resources\Home\index.html",
+                    "Resources\Ruffle\index.html"
+                )
+                RequiredDirectories = @("Bot")
+                HashedFiles = [ordered]@{}
+                ForbiddenPaths = @()
+            }
+        }
+        "Ruffle" {
+            $hashedFiles = [ordered]@{}
+            foreach ($entry in (Get-NativeRuffleRuntimeFiles).GetEnumerator()) {
+                $hashedFiles["RuffleNative\$($entry.Key)"] = $entry.Value
+            }
+            return [pscustomobject]@{
+                RequiredFiles = @(
+                    "Grimoire Exodus Ruffle.exe",
+                    "Grimoire Exodus Ruffle.exe.config",
+                    "Grimoire.Updater.exe",
+                    "grimoire-exodus.swf",
+                    "RuffleNative\$($script:NativeRuffleExeName)",
+                    "RuffleNative\LICENSE",
+                    "RuffleNative\LICENSE-RUFFLE.md",
+                    "RuffleNative\SOURCE.txt",
+                    "AxInterop.ShockwaveFlashObjects.dll",
+                    "Interop.ShockwaveFlashObjects.dll",
+                    "Microsoft.Web.WebView2.Core.dll",
+                    "Microsoft.Web.WebView2.WinForms.dll",
+                    "runtimes\win-x86\native\WebView2Loader.dll",
+                    "Resources\Home\index.html"
+                )
+                RequiredDirectories = @("Bot")
+                HashedFiles = $hashedFiles
+                ForbiddenPaths = @(
+                    "Grimoire Exodus.exe",
+                    "Flash.ocx",
+                    "Ruffle",
+                    "Resources\Ruffle",
+                    "Mods",
+                    "RuffleNative\Mods"
+                )
+            }
+        }
+        default { throw "Unknown build variant: $BuildVariant" }
+    }
+}
+
+function Assert-CompleteBuildOutput([string]$OutputDirectory, [string]$BuildVariant = "Flash") {
+    $contract = Get-BuildOutputContract $BuildVariant
+    foreach ($requiredFile in $contract.RequiredFiles) {
         if (-not (Test-Path -LiteralPath (Join-Path $OutputDirectory $requiredFile) -PathType Leaf)) {
             throw "The build output is incomplete and was not published. Missing: $requiredFile"
         }
     }
-    if (-not (Test-Path -LiteralPath (Join-Path $OutputDirectory "Bot") -PathType Container)) {
-        throw "The build output is incomplete and was not published. Missing: Bot"
+    foreach ($requiredDirectory in $contract.RequiredDirectories) {
+        if (-not (Test-Path -LiteralPath (Join-Path $OutputDirectory $requiredDirectory) -PathType Container)) {
+            throw "The build output is incomplete and was not published. Missing: $requiredDirectory"
+        }
+    }
+    foreach ($entry in $contract.HashedFiles.GetEnumerator()) {
+        Assert-FileHash (Join-Path $OutputDirectory $entry.Key) $entry.Value "Build output file $($entry.Key)"
+    }
+    foreach ($forbiddenPath in $contract.ForbiddenPaths) {
+        if (Test-Path -LiteralPath (Join-Path $OutputDirectory $forbiddenPath)) {
+            throw "The $BuildVariant build output contains a forbidden path and was not published: $forbiddenPath"
+        }
     }
 }
 
-function Complete-BrandedOutput([string]$BuildConfiguration, [string]$RequestedOutputDirectory) {
+function Complete-BrandedOutput([string]$BuildConfiguration, [string]$RequestedOutputDirectory, [string]$BuildVariant = "Flash") {
     $outputDirectory = if ([string]::IsNullOrWhiteSpace($RequestedOutputDirectory)) {
-        Get-DefaultBuildOutputDirectory $BuildConfiguration
+        Get-DefaultBuildOutputDirectory $BuildConfiguration $BuildVariant
     }
     else {
         $RequestedOutputDirectory
     }
+    $brandedExecutableName = Get-BrandedExecutableName $BuildVariant
+    $brandedBaseName = [IO.Path]::GetFileNameWithoutExtension($brandedExecutableName)
     $legacyExecutable = Join-Path $outputDirectory "Grimoire.exe"
-    $brandedExecutable = Join-Path $outputDirectory "Grimoire Exodus.exe"
+    $brandedExecutable = Join-Path $outputDirectory $brandedExecutableName
     if (-not (Test-Path -LiteralPath $legacyExecutable)) {
         throw "The build completed without producing $legacyExecutable."
     }
@@ -440,7 +723,7 @@ function Complete-BrandedOutput([string]$BuildConfiguration, [string]$RequestedO
     $pairs = @(
         @($legacyExecutable, $brandedExecutable),
         @("$legacyExecutable.config", "$brandedExecutable.config"),
-        @((Join-Path $outputDirectory "Grimoire.pdb"), (Join-Path $outputDirectory "Grimoire Exodus.pdb"))
+        @((Join-Path $outputDirectory "Grimoire.pdb"), (Join-Path $outputDirectory "$brandedBaseName.pdb"))
     )
     foreach ($pair in $pairs) {
         $source = $pair[0]
@@ -456,9 +739,15 @@ function Complete-BrandedOutput([string]$BuildConfiguration, [string]$RequestedO
     return $brandedExecutable
 }
 
-function Invoke-ExodusBuild([string]$BuildConfiguration, [string]$Verbosity = "minimal", [string]$RequestedOutputDirectory) {
-    Get-BundledFlashRuntime | Out-Null
-    Get-BundledRuffleRuntime | Out-Null
+function Invoke-ExodusBuild([string]$BuildConfiguration, [string]$Verbosity = "minimal", [string]$RequestedOutputDirectory, [string]$BuildVariant = "Flash") {
+    $variantSuffix = Get-BuildVariantSuffix $BuildVariant
+    if ($BuildVariant -eq "Ruffle") {
+        Get-NativeRuffleRuntime | Out-Null
+    }
+    else {
+        Get-BundledFlashRuntime | Out-Null
+        Get-BundledRuffleRuntime | Out-Null
+    }
     Assert-FileHash $script:DesktopSwfPath $script:DesktopSwfHash "Desktop Flash Player bootstrap"
     $msbuild = Get-MSBuildPath
     Invoke-NuGetRestore $msbuild
@@ -475,13 +764,13 @@ function Invoke-ExodusBuild([string]$BuildConfiguration, [string]$Verbosity = "m
     }
 
     foreach ($configurationName in $configurations) {
-        Write-Host "Building $configurationName..." -ForegroundColor Cyan
-        $defaultOutputDirectory = Get-DefaultBuildOutputDirectory $configurationName
+        Write-Host "Building $configurationName$variantSuffix..." -ForegroundColor Cyan
+        $defaultOutputDirectory = Get-DefaultBuildOutputDirectory $configurationName $BuildVariant
         $buildOutputDirectory = $resolvedOutputDirectory
         $stagingDirectory = $null
         if ([string]::IsNullOrWhiteSpace($resolvedOutputDirectory)) {
             Assert-DefaultBuildOutputAvailable $defaultOutputDirectory
-            $stagingDirectory = Join-Path $script:RootDirectory "app\obj\exodus-build\$configurationName-$([Guid]::NewGuid().ToString('N'))"
+            $stagingDirectory = Join-Path $script:RootDirectory "app\obj\exodus-build\$configurationName$variantSuffix-$([Guid]::NewGuid().ToString('N'))"
             New-Item -ItemType Directory -Path $stagingDirectory -Force | Out-Null
             $buildOutputDirectory = $stagingDirectory
         }
@@ -490,16 +779,19 @@ function Invoke-ExodusBuild([string]$BuildConfiguration, [string]$Verbosity = "m
         if (-not [string]::IsNullOrWhiteSpace($buildOutputDirectory)) {
             $msbuildArguments += "/p:OutputPath=$buildOutputDirectory"
         }
+        if ($BuildVariant -eq "Ruffle") {
+            $msbuildArguments += "/p:GrimoireEngineVariant=NativeRuffle"
+        }
 
         try {
             & $msbuild @msbuildArguments |
                 ForEach-Object { Write-Host $_ }
             if ($LASTEXITCODE -ne 0) {
-                throw "$configurationName build failed with exit code $LASTEXITCODE."
+                throw "$configurationName$variantSuffix build failed with exit code $LASTEXITCODE."
             }
 
-            $builtExecutable = Complete-BrandedOutput $configurationName $buildOutputDirectory
-            Assert-CompleteBuildOutput $buildOutputDirectory
+            $builtExecutable = Complete-BrandedOutput $configurationName $buildOutputDirectory $BuildVariant
+            Assert-CompleteBuildOutput $buildOutputDirectory $BuildVariant
             if ($null -ne $stagingDirectory) {
                 Publish-DefaultBuildOutput $stagingDirectory $defaultOutputDirectory
                 $publishedExecutable = Join-Path $defaultOutputDirectory (Split-Path -Leaf $builtExecutable)
@@ -732,14 +1024,21 @@ function Update-ExodusVersion([string]$VersionPart) {
         "<ApplicationVersion>$newVersion</ApplicationVersion>")
     Set-Content -LiteralPath $script:ProjectPath -Value $project -Encoding UTF8 -NoNewline
 
-    $manifest = Get-Content -LiteralPath $script:ManifestPath -Raw
+    # Both application manifests (Flash and native Ruffle variant) carry the same
+    # assemblyIdentity version. Validate both before writing either.
     $applicationIdentityPattern = '(?s)(?<prefix><assemblyIdentity\b(?=[^>]*\bname="Grimoire\.Exodus")[^>]*\bversion=")\d+\.\d+\.\d+\.\d+(?<suffix>")'
-    if ([regex]::Matches($manifest, $applicationIdentityPattern).Count -ne 1) {
-        throw "Could not find exactly one Grimoire.Exodus assembly version in $($script:ManifestPath)."
-    }
     $manifestReplacement = '${prefix}' + $newVersion + '${suffix}'
-    $manifest = [regex]::Replace($manifest, $applicationIdentityPattern, $manifestReplacement)
-    Set-Content -LiteralPath $script:ManifestPath -Value $manifest -Encoding UTF8 -NoNewline
+    $updatedManifests = [ordered]@{}
+    foreach ($manifestPath in @($script:ManifestPath, $script:NativeRuffleManifestPath)) {
+        $manifest = Get-Content -LiteralPath $manifestPath -Raw
+        if ([regex]::Matches($manifest, $applicationIdentityPattern).Count -ne 1) {
+            throw "Could not find exactly one Grimoire.Exodus assembly version in $manifestPath."
+        }
+        $updatedManifests[$manifestPath] = [regex]::Replace($manifest, $applicationIdentityPattern, $manifestReplacement)
+    }
+    foreach ($entry in $updatedManifests.GetEnumerator()) {
+        Set-Content -LiteralPath $entry.Key -Value $entry.Value -Encoding UTF8 -NoNewline
+    }
 
     $program = Get-Content -LiteralPath $script:ProgramPath -Raw
     $today = Get-Date -Format "yyyy-MM-dd"
@@ -839,20 +1138,28 @@ if ($MyInvocation.InvocationName -ne '.') {
     switch ($Command) {
         "build" {
             Show-ExodusBanner
-            Invoke-ExodusBuild $Configuration "minimal" $OutputDirectory | Out-Null
+            Invoke-ExodusBuild $Configuration "minimal" $OutputDirectory $Variant | Out-Null
         }
         "dev" {
             Show-ExodusBanner
-            $executable = Invoke-ExodusBuild "Debug" "detailed" $OutputDirectory | Select-Object -Last 1
+            $executable = Invoke-ExodusBuild "Debug" "detailed" $OutputDirectory $Variant | Select-Object -Last 1
             Write-Host "Launching development client..." -ForegroundColor Cyan
             Start-Process -FilePath $executable -WorkingDirectory (Split-Path -Parent $executable)
         }
         "runtime" {
             Show-ExodusBanner
-            Get-BundledFlashRuntime | Out-Null
-            Get-BundledRuffleRuntime | Out-Null
+            if ($Variant -eq "Ruffle") {
+                Get-NativeRuffleRuntime | Out-Null
+            }
+            else {
+                Get-BundledFlashRuntime | Out-Null
+                Get-BundledRuffleRuntime | Out-Null
+            }
         }
         "installer" {
+            if ($Variant -eq "Ruffle") {
+                throw "The installer is not supported yet for -Variant Ruffle. Build the variant with: .\exodus.ps1 build -Variant Ruffle"
+            }
             Show-ExodusBanner
             New-ExodusInstaller | Out-Null
         }

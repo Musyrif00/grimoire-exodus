@@ -615,6 +615,8 @@ namespace Grimoire.UI
 
         private void QueueModernUpdateInstall()
         {
+            if (BuildVariant.IsNativeRuffle)
+                throw new ModernUiActionException("UPDATE_NOT_AVAILABLE", BuildVariant.UpdatesUnavailableMessage);
             UpdateRelease release = availableUpdate;
             if (release == null)
                 throw new ModernUiActionException("UPDATE_NOT_AVAILABLE", "No application update is currently available.");

@@ -1,7 +1,11 @@
 [CmdletBinding()]
 param(
     [ValidateSet("Debug", "Release")]
-    [string]$Configuration = "Debug"
+    [string]$Configuration = "Debug",
+
+    # Ruffle also checks the variant required-file list against app\bin\<Configuration>-Ruffle.
+    [ValidateSet("Flash", "Ruffle")]
+    [string]$Variant = "Flash"
 )
 
 $ErrorActionPreference = "Stop"
@@ -38,7 +42,15 @@ try {
         throw "Compiling the compatibility-check test failed with exit code $LASTEXITCODE."
     }
 
-    & $smokeExecutable
+    $smokeArguments = @()
+    if ($Variant -eq "Ruffle") {
+        $variantOutput = Join-Path $rootDirectory "app\bin\$Configuration-Ruffle"
+        if (-not (Test-Path -LiteralPath (Join-Path $variantOutput "Grimoire Exodus Ruffle.exe"))) {
+            throw "The Ruffle build output was not found. Run .\exodus.ps1 build -Configuration $Configuration -Variant Ruffle first."
+        }
+        $smokeArguments += $variantOutput
+    }
+    & $smokeExecutable @smokeArguments
     if ($LASTEXITCODE -ne 0) {
         throw "Compatibility-check validation failed with exit code $LASTEXITCODE."
     }

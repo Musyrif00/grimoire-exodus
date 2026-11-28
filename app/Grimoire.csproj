@@ -93,6 +93,17 @@
     <CodeAnalysisRuleSet>MinimumRecommendedRules.ruleset</CodeAnalysisRuleSet>
     <Prefer32Bit>true</Prefer32Bit>
   </PropertyGroup>
+  <!--
+    Native Ruffle build variant. exodus.ps1 -Variant Ruffle passes
+    /p:GrimoireEngineVariant=NativeRuffle; never pass DefineConstants or
+    ApplicationManifest as global properties. The variant keeps separate
+    intermediates so the two builds never share obj output.
+  -->
+  <PropertyGroup Condition="'$(GrimoireEngineVariant)' == 'NativeRuffle'">
+    <DefineConstants>$(DefineConstants);GRIMOIRE_NATIVE_RUFFLE</DefineConstants>
+    <ApplicationManifest>Grimoire.NativeRuffle.manifest</ApplicationManifest>
+    <IntermediateOutputPath>obj\$(Configuration)-NativeRuffle\</IntermediateOutputPath>
+  </PropertyGroup>
   <PropertyGroup>
     <StartupObject>
     </StartupObject>
@@ -346,6 +357,11 @@
     <Compile Include="Grimoire.Clients\HostCallbackQueue.cs" />
     <Compile Include="Grimoire.Clients\IFlashBridge.cs" />
     <Compile Include="Grimoire.Clients\IRuffleFrameHost.cs" />
+    <Compile Include="Grimoire.Clients\NativeRuffle\NativeRuffleEngineProcess.cs" />
+    <Compile Include="Grimoire.Clients\NativeRuffle\NativeRuffleFlashBridge.cs" />
+    <Compile Include="Grimoire.Clients\NativeRuffle\NativeRufflePipePair.cs" />
+    <Compile Include="Grimoire.Clients\NativeRuffle\NativeRuffleProtocol.cs" />
+    <Compile Include="Grimoire.Clients\NativeRuffle\NativeRuffleSlot.cs" />
     <Compile Include="Grimoire.Clients\RuffleEngineAvailability.cs" />
     <Compile Include="Grimoire.Clients\RuffleFlashBridge.cs" />
     <Compile Include="Grimoire.Clients\RuffleLocalHost.cs" />
@@ -568,6 +584,7 @@
     <Compile Include="Grimoire.Utils\NetworkUtils.cs" />
     <Compile Include="Grimoire.Utils\ReflectUtils.cs" />
     <Compile Include="Grimoire.Utils\TimeLimiter.cs" />
+    <Compile Include="Grimoire\BuildVariant.cs" />
     <Compile Include="Grimoire\Program.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
     <Compile Include="Properties\Settings.Designer.cs">
@@ -636,6 +653,7 @@
   <ItemGroup>
     <None Include="app.config" />
     <None Include="Grimoire.manifest" />
+    <None Include="Grimoire.NativeRuffle.manifest" />
     <None Include="packages.config" />
     <None Include="Properties\App.config">
       <SubType>Designer</SubType>
@@ -665,7 +683,7 @@
     <Content Include="Resources\Home\index.html">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
-    <Content Include="Resources\Ruffle\index.html">
+    <Content Include="Resources\Ruffle\index.html" Condition="'$(GrimoireEngineVariant)' != 'NativeRuffle'">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
     <Content Include="Resources\Home\images\ashfall-dragons.png">
@@ -681,12 +699,28 @@
       <Link>grimoire-exodus.swf</Link>
       <CopyToOutputDirectory>Always</CopyToOutputDirectory>
     </Content>
-    <Content Include="Runtime\Flash\Flash.ocx" Condition="Exists('Runtime\Flash\Flash.ocx')">
+    <Content Include="Runtime\Flash\Flash.ocx" Condition="'$(GrimoireEngineVariant)' != 'NativeRuffle' And Exists('Runtime\Flash\Flash.ocx')">
       <Link>Flash.ocx</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
-    <Content Include="Runtime\Ruffle\*.*" Condition="Exists('Runtime\Ruffle\ruffle.js')">
+    <Content Include="Runtime\Ruffle\*.*" Condition="'$(GrimoireEngineVariant)' != 'NativeRuffle' And Exists('Runtime\Ruffle\ruffle.js')">
       <Link>Ruffle\%(Filename)%(Extension)</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="Runtime\RuffleNative\grimcodex-engine.exe" Condition="'$(GrimoireEngineVariant)' == 'NativeRuffle' And Exists('Runtime\RuffleNative\grimcodex-engine.exe')">
+      <Link>RuffleNative\grimcodex-engine.exe</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="Runtime\RuffleNative\LICENSE" Condition="'$(GrimoireEngineVariant)' == 'NativeRuffle' And Exists('Runtime\RuffleNative\LICENSE')">
+      <Link>RuffleNative\LICENSE</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="Runtime\RuffleNative\LICENSE-RUFFLE.md" Condition="'$(GrimoireEngineVariant)' == 'NativeRuffle' And Exists('Runtime\RuffleNative\LICENSE-RUFFLE.md')">
+      <Link>RuffleNative\LICENSE-RUFFLE.md</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="Runtime\RuffleNative\SOURCE.txt" Condition="'$(GrimoireEngineVariant)' == 'NativeRuffle' And Exists('Runtime\RuffleNative\SOURCE.txt')">
+      <Link>RuffleNative\SOURCE.txt</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
     <Content Include="packages\Microsoft.Web.WebView2.1.0.4314.35\LICENSE.txt" Condition="Exists('packages\Microsoft.Web.WebView2.1.0.4314.35\LICENSE.txt')">

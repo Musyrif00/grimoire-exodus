@@ -35,6 +35,21 @@ namespace Grimoire.Utils
             "Interop.ShockwaveFlashObjects.dll",
             "DarkUI.dll"
         };
+        // The Ruffle build ships the pinned native engine instead of Flash.ocx.
+        private static readonly string[] NativeRuffleRequiredApplicationFiles =
+        {
+            "Grimoire.Updater.exe",
+            "grimoire-exodus.swf",
+            @"RuffleNative\grimcodex-engine.exe",
+            @"RuffleNative\LICENSE",
+            @"RuffleNative\LICENSE-RUFFLE.md",
+            @"RuffleNative\SOURCE.txt",
+            "AxInterop.ShockwaveFlashObjects.dll",
+            "Interop.ShockwaveFlashObjects.dll",
+            "DarkUI.dll"
+        };
+        private const string NativeEngineCheckId = "native-engine";
+        private const string NativeEngineCheckTitle = "Native Ruffle engine";
 
         private readonly object statusLock = new object();
         private readonly Dictionary<string, CompatibilityCheckOperation> statuses =
@@ -67,7 +82,7 @@ namespace Grimoire.Utils
                     Success = true,
                     Completed = false,
                     Message = "Running compatibility checks...",
-                    Checks = CreatePendingChecks()
+                    Checks = CreatePendingChecks(normalized.NativeRuffleBuild)
                 };
                 activeRequestId = requestId;
                 StoreUnsafe(pending);
@@ -97,13 +112,18 @@ namespace Grimoire.Utils
             if (context == null)
                 throw new ArgumentNullException(nameof(context));
 
+            // The Ruffle build swaps the Flash runtime check for the native
+            // engine check in the same position, so the network checks still
+            // follow the first seven local checks.
             List<CompatibilityCheckResult> checks = new List<CompatibilityCheckResult>
             {
                 CheckWindows(),
                 CheckDotNetFramework(),
-                CheckProcessArchitecture(),
-                CheckRequiredFiles(context.ApplicationDirectory),
-                CheckFlashPrerequisites(context.ApplicationDirectory),
+                CheckProcessArchitecture(context.NativeRuffleBuild),
+                CheckRequiredFiles(context.ApplicationDirectory, context.NativeRuffleBuild),
+                context.NativeRuffleBuild
+                    ? CheckNativeRuffleEngine(context.NativeEngineVerified)
+                    : CheckFlashPrerequisites(context.ApplicationDirectory),
                 CheckWritableDirectories(context),
                 CheckResourceHeadroom(context),
                 CheckClientInitialization(context),
@@ -114,13 +134,20 @@ namespace Grimoire.Utils
 
         internal static List<CompatibilityCheckResult> CreatePendingChecks()
         {
+            return CreatePendingChecks(false);
+        }
+
+        internal static List<CompatibilityCheckResult> CreatePendingChecks(bool nativeRuffleBuild)
+        {
             return new List<CompatibilityCheckResult>
             {
                 Pending("windows", "Windows compatibility"),
                 Pending("dotnet", ".NET Framework 4.8"),
                 Pending("architecture", "32-bit runtime"),
                 Pending("required-files", "Required application files"),
-                Pending("flash-runtime", "Bundled Flash runtime"),
+                nativeRuffleBuild
+                    ? Pending(NativeEngineCheckId, NativeEngineCheckTitle)
+                    : Pending("flash-runtime", "Bundled Flash runtime"),
                 Pending("writable-data", "Writable app data"),
                 Pending("headroom", "Storage and memory headroom"),
                 Pending("aqw-network", "AQW service reachability"),
@@ -321,22 +348,25 @@ namespace Grimoire.Utils
             return 0;
         }
 
-        private static CompatibilityCheckResult CheckProcessArchitecture()
+        private static CompatibilityCheckResult CheckProcessArchitecture(bool nativeRuffleBuild)
         {
             return Environment.Is64BitProcess
                 ? Fail(
                     "architecture",
                     "32-bit runtime",
-                    "Grimoire is running as a 64-bit process, which cannot host the bundled Flash ActiveX control. Reinstall the official x86 build.")
+                    nativeRuffleBuild
+                        ? "Grimoire is running as a 64-bit process instead of the official 32-bit host. Reinstall the official x86 build."
+                        : "Grimoire is running as a 64-bit process, which cannot host the bundled Flash ActiveX control. Reinstall the official x86 build.")
                 : Pass(
                     "architecture",
                     "32-bit runtime",
                     "Grimoire is running with the required 32-bit process architecture.");
         }
 
-        private static CompatibilityCheckResult CheckRequiredFiles(string applicationDirectory)
+        private static CompatibilityCheckResult CheckRequiredFiles(string applicationDirectory, bool nativeRuffleBuild)
         {
-            List<string> missing = RequiredApplicationFiles
+            // Names are application-relative; the result never includes a local path.
+            List<string> missing = (nativeRuffleBuild ? NativeRuffleRequiredApplicationFiles : RequiredApplicationFiles)
                 .Where(name => !File.Exists(Path.Combine(applicationDirectory, name)))
                 .ToList();
             if (missing.Count == 0)
@@ -344,7 +374,9 @@ namespace Grimoire.Utils
                 return Pass(
                     "required-files",
                     "Required application files",
-                    "The updater, Flash runtime, SWF bridge, and required interop files are present.");
+                    nativeRuffleBuild
+                        ? "The updater, native Ruffle engine, SWF bridge, and required interop files are present."
+                        : "The updater, Flash runtime, SWF bridge, and required interop files are present.");
             }
 
             return Fail(
@@ -375,6 +407,21 @@ namespace Grimoire.Utils
                 "flash-runtime",
                 "Bundled Flash runtime",
                 "The private app-local Flash prerequisites are ready and do not require Clean Flash.");
+        }
+
+        // The caller verifies the engine (present, pinned SHA-256, no Mods
+        // folder) and passes only the outcome, so no path or hash reaches the report.
+        private static CompatibilityCheckResult CheckNativeRuffleEngine(bool verified)
+        {
+            return verified
+                ? Pass(
+                    NativeEngineCheckId,
+                    NativeEngineCheckTitle,
+                    "The bundled native Ruffle engine (grimcodex v1.1.0) is present and matches its pinned SHA-256.")
+                : Fail(
+                    NativeEngineCheckId,
+                    NativeEngineCheckTitle,
+                    "The native Ruffle engine is missing or damaged. Rebuild or reinstall Grimoire Exodus Ruffle.");
         }
 
         private static CompatibilityCheckResult CheckWritableDirectories(CompatibilityCheckContext context)
@@ -526,7 +573,9 @@ namespace Grimoire.Utils
             return Warning(
                 "client-initialization",
                 "AQW client initialization",
-                "The selected AQW client had not reported load progress when the checkup began. Check AQW reachability and the bundled Flash files above.");
+                context.NativeRuffleBuild
+                    ? "The selected AQW client had not reported load progress when the checkup began. Check AQW reachability and the native Ruffle engine above."
+                    : "The selected AQW client had not reported load progress when the checkup began. Check AQW reachability and the bundled Flash files above.");
         }
 
         private static CompatibilityCheckResult CheckExperimentalSettings(CompatibilityCheckContext context)
@@ -534,6 +583,20 @@ namespace Grimoire.Utils
             List<string> enabled = new List<string>();
             if (context.MultiClientEnabled)
                 enabled.Add("multi-client mode");
+            // The engine selection and Flash rendering preferences do not apply
+            // to the Ruffle build; they stay stored for the Flash build only.
+            if (context.NativeRuffleBuild)
+            {
+                return enabled.Count == 0
+                    ? Pass(
+                        "experimental-settings",
+                        "Experimental settings",
+                        "Compatibility-sensitive experimental multi-client options are not enabled.")
+                    : Warning(
+                        "experimental-settings",
+                        "Experimental settings",
+                        "Enabled: multi-client mode. Each client runs its own native Ruffle engine; if a client stalls, test with one client.");
+            }
             if (string.Equals(context.GameEngine, "Ruffle", StringComparison.OrdinalIgnoreCase))
             {
                 enabled.Add("Ruffle engine");
@@ -658,7 +721,9 @@ namespace Grimoire.Utils
                     GameEngine = NormalizeInline(context.GameEngine, 32),
                     GameEngineAvailabilityError = NormalizeInline(context.GameEngineAvailabilityError, 160),
                     RenderingProfile = NormalizeInline(context.RenderingProfile, 32),
-                    WorkingSetBytes = Math.Max(0L, context.WorkingSetBytes)
+                    WorkingSetBytes = Math.Max(0L, context.WorkingSetBytes),
+                    NativeRuffleBuild = context.NativeRuffleBuild,
+                    NativeEngineVerified = context.NativeEngineVerified
                 };
                 return true;
             }
@@ -833,6 +898,12 @@ namespace Grimoire.Utils
         public string RenderingProfile { get; set; }
 
         public long WorkingSetBytes { get; set; }
+
+        /// <summary>True in the Ruffle build (no Flash.ocx; out-of-process native engine).</summary>
+        public bool NativeRuffleBuild { get; set; }
+
+        /// <summary>The Ruffle build's engine passed its presence, SHA-256, and Mods checks.</summary>
+        public bool NativeEngineVerified { get; set; }
     }
 
     internal sealed class CompatibilityCheckOperation

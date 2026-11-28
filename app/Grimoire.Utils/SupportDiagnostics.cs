@@ -138,7 +138,7 @@ namespace Grimoire.Utils
             report.AppendLine("Process architecture: " + (Environment.Is64BitProcess ? "64-bit" : "32-bit"));
             report.AppendLine("OS architecture: " + (Environment.Is64BitOperatingSystem ? "64-bit" : "32-bit"));
             report.AppendLine("Logical processors: " + Environment.ProcessorCount.ToString(CultureInfo.InvariantCulture));
-            report.AppendLine("Selected game engine: " + GetSelectedGameEngine());
+            report.AppendLine("Selected game engine: " + DescribeGameEngine(IsNativeRuffleBuild(), GetSelectedGameEngine()));
             report.AppendLine("WebView2 Runtime: " + GetWebView2Version());
 
             try
@@ -159,6 +159,37 @@ namespace Grimoire.Utils
         {
             Version version = typeof(SupportDiagnostics).Assembly.GetName().Version;
             return version == null ? "Unknown" : version.ToString();
+        }
+
+        /// <summary>
+        /// The Ruffle build always uses the pinned native engine, whatever the
+        /// shared engine preference says. No path is ever reported.
+        /// </summary>
+        internal static string DescribeGameEngine(bool nativeRuffleBuild, string selectedEngine)
+        {
+            return nativeRuffleBuild
+                ? "native Ruffle (grimcodex v1.1.0)"
+                : string.IsNullOrWhiteSpace(selectedEngine) ? "Unknown" : selectedEngine;
+        }
+
+        // Read by reflection because this file is also compiled on its own by
+        // the support-diagnostics smoke test.
+        private static bool IsNativeRuffleBuild()
+        {
+            try
+            {
+                Type variantType = Type.GetType("Grimoire.BuildVariant, Grimoire", false);
+                // C# 5 syntax: the smoke test compiles this file with the
+                // .NET Framework csc.exe.
+                FieldInfo marker = variantType == null
+                    ? null
+                    : variantType.GetField("NativeRuffle", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
+                return marker != null && marker.IsLiteral && Equals(marker.GetRawConstantValue(), true);
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private static string GetSelectedGameEngine()

@@ -1,6 +1,7 @@
 using System;
 using System.Threading;
 using Grimoire.Botting;
+using Grimoire.Clients.NativeRuffle;
 using Grimoire.Game;
 using Grimoire.Networking;
 using Grimoire.Tools;
@@ -50,6 +51,8 @@ namespace Grimoire.Clients
             activeXBridge?.BindSession(this);
             RuffleFlashBridge ruffleBridge = flashBridge as RuffleFlashBridge;
             ruffleBridge?.BindSession(this);
+            NativeRuffleFlashBridge nativeRuffleBridge = flashBridge as NativeRuffleFlashBridge;
+            nativeRuffleBridge?.BindSession(this);
             Bot bot = botEngine as Bot;
             bot?.BindSession(this);
             if (BotEngine != null)

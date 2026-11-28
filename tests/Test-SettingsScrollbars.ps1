@@ -3,13 +3,17 @@ param(
     [ValidateSet("Debug", "Release")]
     [string]$Configuration = "Debug",
 
-    [string]$OutputDirectory
+    [string]$OutputDirectory,
+
+    # Ruffle tests the native Ruffle build in app\bin\<Configuration>-Ruffle.
+    [ValidateSet("Flash", "Ruffle")]
+    [string]$Variant = "Flash"
 )
 
 $ErrorActionPreference = "Stop"
 $rootDirectory = Split-Path -Parent $PSScriptRoot
 $outputDirectory = if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
-    Join-Path $rootDirectory "app\bin\$Configuration"
+    Join-Path $rootDirectory $(if ($Variant -eq "Ruffle") { "app\bin\$Configuration-Ruffle" } else { "app\bin\$Configuration" })
 }
 else {
     [IO.Path]::GetFullPath($(if ([IO.Path]::IsPathRooted($OutputDirectory)) {
@@ -20,7 +24,7 @@ else {
 }
 $compiler = Join-Path $env:WINDIR "Microsoft.NET\Framework\v4.0.30319\csc.exe"
 $source = Join-Path $PSScriptRoot "SettingsScrollbarSmoke.cs"
-$client = Join-Path $outputDirectory "Grimoire Exodus.exe"
+$client = Join-Path $outputDirectory $(if ($Variant -eq "Ruffle") { "Grimoire Exodus Ruffle.exe" } else { "Grimoire Exodus.exe" })
 $darkUi = Join-Path $outputDirectory "DarkUI.dll"
 $clientProbe = Join-Path $outputDirectory "Grimoire.dll"
 $smokeExecutable = Join-Path $outputDirectory "SettingsScrollbarSmoke-$PID.exe"

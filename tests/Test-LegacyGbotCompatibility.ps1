@@ -3,10 +3,16 @@ param(
     [ValidateSet("Debug", "Release")]
     [string]$Configuration = "Debug",
     [string]$BotDirectory,
-    [string]$OutputDirectory
+    [string]$OutputDirectory,
+    [string]$ClientFileName = "Grimoire Exodus.exe"
 )
 
 $ErrorActionPreference = "Stop"
+if ([string]::IsNullOrWhiteSpace($ClientFileName) -or
+    $ClientFileName.IndexOfAny([IO.Path]::GetInvalidFileNameChars()) -ge 0 -or
+    -not $ClientFileName.EndsWith(".exe", [StringComparison]::OrdinalIgnoreCase)) {
+    throw "-ClientFileName must be a plain .exe file name, such as 'Grimoire Exodus.exe'."
+}
 $rootDirectory = Split-Path -Parent $PSScriptRoot
 $outputDirectory = if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
     Join-Path $rootDirectory "app\bin\$Configuration"
@@ -23,7 +29,7 @@ $source = Join-Path $PSScriptRoot "LegacyGbotCompatibilitySmoke.cs"
 $sharedFixtureDirectory = Join-Path $rootDirectory "shared\fixtures\gbot"
 $smokeExecutable = Join-Path $outputDirectory "LegacyGbotCompatibilitySmoke.exe"
 $legacyAssemblyName = Join-Path $outputDirectory "Grimoire.exe"
-$brandedAssemblyName = Join-Path $outputDirectory "Grimoire Exodus.exe"
+$brandedAssemblyName = Join-Path $outputDirectory $ClientFileName
 $grimoireAssembly = if (Test-Path -LiteralPath $legacyAssemblyName) {
     $legacyAssemblyName
 }

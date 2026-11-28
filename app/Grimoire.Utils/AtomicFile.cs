@@ -9,6 +9,32 @@ namespace Grimoire.Utils
     {
         public static void WriteAllLines(string path, IEnumerable<string> lines)
         {
+            WriteAtomically(path, delegate(FileStream stream)
+            {
+                using (StreamWriter writer = new StreamWriter(stream, new UTF8Encoding(false), 4096, true))
+                {
+                    foreach (string line in lines)
+                    {
+                        writer.WriteLine(line);
+                    }
+                    writer.Flush();
+                }
+            });
+        }
+
+        public static void WriteAllBytes(string path, byte[] bytes)
+        {
+            if (bytes == null)
+                throw new ArgumentNullException(nameof(bytes));
+
+            WriteAtomically(path, delegate(FileStream stream)
+            {
+                stream.Write(bytes, 0, bytes.Length);
+            });
+        }
+
+        private static void WriteAtomically(string path, Action<FileStream> write)
+        {
             if (string.IsNullOrWhiteSpace(path))
                 throw new ArgumentException("A destination path is required.", nameof(path));
 
@@ -28,13 +54,8 @@ namespace Grimoire.Utils
                     FileShare.None,
                     4096,
                     FileOptions.WriteThrough))
-                using (StreamWriter writer = new StreamWriter(stream, new UTF8Encoding(false)))
                 {
-                    foreach (string line in lines)
-                    {
-                        writer.WriteLine(line);
-                    }
-                    writer.Flush();
+                    write(stream);
                     stream.Flush(true);
                 }
 

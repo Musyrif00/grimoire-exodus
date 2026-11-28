@@ -2,6 +2,7 @@ using AxShockwaveFlashObjects;
 using DarkUI.Forms;
 using Grimoire.Botting;
 using Grimoire.Clients;
+using Grimoire.Clients.NativeRuffle;
 using Grimoire.Game;
 using Grimoire.Networking;
 using Grimoire.Tools;
@@ -377,7 +378,7 @@ namespace Grimoire.UI
                 if (session != null && clientSessions.Sessions.Contains(session))
                     clientSessions.Remove(session);
                 StartupDiagnostics.RecordException("Additional client initialization", exception, false);
-                if (showErrors)
+                if (showErrors && !(exception is NativeRuffleEngineUnavailableException))
                 {
                     DarkMessageBox.Show(
                         this,
@@ -443,7 +444,9 @@ namespace Grimoire.UI
                 if (session != null && clientSessions.Sessions.Contains(session))
                     clientSessions.Remove(session);
                 StartupDiagnostics.RecordException("Account client initialization", exception, false);
-                message = "Grimoire could not create a client for that account. Existing clients were not changed.";
+                message = exception is NativeRuffleEngineUnavailableException
+                    ? exception.Message
+                    : "Grimoire could not create a client for that account. Existing clients were not changed.";
                 return false;
             }
         }
@@ -464,6 +467,9 @@ namespace Grimoire.UI
 
         private ClientSession CreateClientSession(string displayName, bool openWhenReady)
         {
+            if (BuildVariant.IsNativeRuffle)
+                return CreateNativeRuffleClientSession(displayName, openWhenReady);
+
             GameEngineKind requestedEngine = GetDesktopPreferences().GameEngine;
             if (requestedEngine == GameEngineKind.Ruffle
                 && RuffleEngineAvailability.TryGetFailure(out string unavailableReason))
@@ -482,6 +488,46 @@ namespace Grimoire.UI
                 ShowRuffleFallbackWarning(
                     "Ruffle could not initialize this client. Grimoire will use Flash.ocx for it instead.");
                 return CreateClientSessionCore(displayName, openWhenReady, GameEngineKind.FlashActiveX);
+            }
+        }
+
+        /// <summary>
+        /// The Ruffle build always uses the out-of-process engine. It verifies the
+        /// pinned engine first and never falls back to Flash.ocx or in-process Ruffle;
+        /// the engine-selection preference is ignored and left unchanged.
+        /// </summary>
+        private ClientSession CreateNativeRuffleClientSession(string displayName, bool openWhenReady)
+        {
+            if (!NativeRuffleEngineInstallation.TryVerify(AppPaths.ApplicationDirectory, out string failure))
+            {
+                // The failure names only the application-relative engine file.
+                StartupDiagnostics.RecordException(
+                    "Native Ruffle initialization",
+                    new InvalidOperationException(failure),
+                    false);
+                DarkMessageBox.Show(
+                    this,
+                    NativeRuffleEngineUnavailableException.UserMessage,
+                    "Error in Loading the Game!",
+                    MessageBoxIcon.Error);
+                throw new NativeRuffleEngineUnavailableException();
+            }
+
+            return CreateClientSessionCore(displayName, openWhenReady, GameEngineKind.Ruffle);
+        }
+
+        /// <summary>
+        /// The native engine failed verification. The user has already been shown
+        /// <see cref="UserMessage"/>, so callers do not show a second dialog.
+        /// </summary>
+        private sealed class NativeRuffleEngineUnavailableException : InvalidOperationException
+        {
+            internal const string UserMessage =
+                "The native Ruffle engine is missing or damaged. Rebuild or reinstall Grimoire Exodus Ruffle.";
+
+            internal NativeRuffleEngineUnavailableException()
+                : base(UserMessage)
+            {
             }
         }
 
@@ -517,7 +563,17 @@ namespace Grimoire.UI
 
             try
             {
-                if (engine == GameEngineKind.Ruffle)
+                if (BuildVariant.IsNativeRuffle)
+                {
+                    // A standalone host panel, added like the ActiveX control; the
+                    // engine embeds its own window into it once it reports ready.
+                    NativeRuffleFlashBridge nativeBridge = new NativeRuffleFlashBridge(GetRuffleStorageSlot(displayName));
+                    bridge = nativeBridge;
+                    clientControl = nativeBridge.HostControl;
+                    clientControl.Name = "NativeRuffle" + displayName.Replace(" ", string.Empty);
+                    host.Controls.Add(clientControl);
+                }
+                else if (engine == GameEngineKind.Ruffle)
                 {
                     RuffleFlashBridge ruffleBridge = new RuffleFlashBridge(
                         modernShellActive ? modernShellHost : null,
@@ -600,9 +656,11 @@ namespace Grimoire.UI
                     host.Dispose();
                 }
 
-                StartupDiagnostics.RecordException(engine == GameEngineKind.Ruffle
-                    ? "Ruffle initialization"
-                    : "Flash initialization", exception, false);
+                StartupDiagnostics.RecordException(BuildVariant.IsNativeRuffle
+                    ? "Native Ruffle initialization"
+                    : engine == GameEngineKind.Ruffle
+                        ? "Ruffle initialization"
+                        : "Flash initialization", exception, false);
                 if (engine == GameEngineKind.FlashActiveX && !Program.CheckFlashVersion())
                 {
                     DarkMessageBox.Show(

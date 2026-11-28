@@ -184,36 +184,44 @@ namespace Grimoire.UI
             TabPage page = CreateTabPage("Performance");
             FlowLayoutPanel content = CreateVerticalContent();
 
-            content.Controls.Add(CreateHeading("Game engine"));
+            // The selectors are always configured so their stored values load
+            // and save unchanged. The Ruffle build has one engine and no Flash
+            // presentation layer, so it omits the engine selector and the
+            // Flash-only rendering controls, labels, and notes; the flow layout
+            // closes the space they would occupy.
             ConfigureDropDown(cmbGameEngine, "Flash.ocx (recommended)", "Ruffle (experimental)");
-            content.Controls.Add(CreatePreferenceRow(
-                "AQW engine",
-                "Flash.ocx is the compatibility default. Ruffle uses WebView2 and an isolated local bridge; changes apply only to newly created clients.",
-                cmbGameEngine));
-
-            content.Controls.Add(CreateHeading("Rendering"));
-            Label rendererNote = CreateBodyLabel(
-                "These profiles change how Flash presents the game. Direct and GPU presentation are experimental; game logic, bots, and networking still run on the CPU. Changes apply to newly created clients.");
-            rendererNote.Height = 48;
-            rendererNote.Margin = new Padding(0, 2, 0, 6);
-            rendererNote.Width = 570;
-            content.Controls.Add(rendererNote);
-
             ConfigureDropDown(
                 cmbRenderingProfile,
                 "Automatic (recommended)",
                 "Direct presentation (experimental)",
                 "GPU presentation (experimental — graphics may corrupt)");
-            content.Controls.Add(CreatePreferenceRow(
-                "Rendering profile",
-                "GPU presentation may improve some systems, but long-running sessions can become discolored or show corrupted skill effects on some drivers.",
-                cmbRenderingProfile));
-
             ConfigureDropDown(cmbRenderQuality, "Automatic", "High", "Medium", "Low");
-            content.Controls.Add(CreatePreferenceRow(
-                "Render quality",
-                "Lower quality can reduce vector-rendering work on slower systems. Automatic leaves the Flash default unchanged.",
-                cmbRenderQuality));
+            if (!BuildVariant.IsNativeRuffle)
+            {
+                content.Controls.Add(CreateHeading("Game engine"));
+                content.Controls.Add(CreatePreferenceRow(
+                    "AQW engine",
+                    "Flash.ocx is the compatibility default. Ruffle uses WebView2 and an isolated local bridge; changes apply only to newly created clients.",
+                    cmbGameEngine));
+
+                content.Controls.Add(CreateHeading("Rendering"));
+                Label rendererNote = CreateBodyLabel(
+                    "These profiles change how Flash presents the game. Direct and GPU presentation are experimental; game logic, bots, and networking still run on the CPU. Changes apply to newly created clients.");
+                rendererNote.Height = 48;
+                rendererNote.Margin = new Padding(0, 2, 0, 6);
+                rendererNote.Width = 570;
+                content.Controls.Add(rendererNote);
+
+                content.Controls.Add(CreatePreferenceRow(
+                    "Rendering profile",
+                    "GPU presentation may improve some systems, but long-running sessions can become discolored or show corrupted skill effects on some drivers.",
+                    cmbRenderingProfile));
+
+                content.Controls.Add(CreatePreferenceRow(
+                    "Render quality",
+                    "Lower quality can reduce vector-rendering work on slower systems. Automatic leaves the Flash default unchanged.",
+                    cmbRenderQuality));
+            }
 
             content.Controls.Add(CreateHeading("Frame rate"));
             ConfigurePreferenceCheckBox(
@@ -321,6 +329,9 @@ namespace Grimoire.UI
 
         private TabPage CreateAdvancedTab()
         {
+            if (BuildVariant.IsNativeRuffle)
+                return CreateNativeRuffleAdvancedTab();
+
             TabPage page = CreateTabPage("Advanced");
             TableLayoutPanel content = new TableLayoutPanel
             {
@@ -382,6 +393,73 @@ namespace Grimoire.UI
 
             page.Controls.Add(CreateThemedScrollHost(content));
             return page;
+        }
+
+        /// <summary>
+        /// The Ruffle build has no update channel or update check: the
+        /// prerelease-channel option is omitted (its stored value is kept) and
+        /// the update action is replaced by the unavailable notice, with no button.
+        /// </summary>
+        private TabPage CreateNativeRuffleAdvancedTab()
+        {
+            TabPage page = CreateTabPage("Advanced");
+            TableLayoutPanel content = new TableLayoutPanel
+            {
+                AutoScroll = true,
+                BackColor = BackgroundColor,
+                ColumnCount = 2,
+                Dock = DockStyle.Fill,
+                Padding = new Padding(18),
+                RowCount = 5
+            };
+            content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 70F));
+            content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 30F));
+            content.RowStyles.Add(new RowStyle(SizeType.Absolute, 76F));
+            content.RowStyles.Add(new RowStyle(SizeType.Absolute, 92F));
+            content.RowStyles.Add(new RowStyle(SizeType.Absolute, 92F));
+            content.RowStyles.Add(new RowStyle(SizeType.Absolute, 44F));
+            content.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+
+            ConfigurePreferenceCheckBox(
+                chkUnlimitedClients,
+                "Remove the six-client safety limit",
+                "Allows more than six live clients. Each extra Flash client increases CPU, memory, and handle use in the 32-bit process.");
+            chkUnlimitedClients.Dock = DockStyle.Fill;
+            chkUnlimitedClients.Margin = new Padding(0, 4, 0, 10);
+            content.Controls.Add(chkUnlimitedClients, 0, 0);
+            content.SetColumnSpan(chkUnlimitedClients, 2);
+
+            AddAdvancedAction(
+                content,
+                1,
+                "Delete character information",
+                "Permanently removes every saved account and encrypted password from the Account Locker.",
+                "Delete credentials",
+                DeleteCredentials_Click);
+            AddAdvancedAction(
+                content,
+                2,
+                "Full reset",
+                "Removes Grimoire settings, saved characters, logs, recovery data, cache, and downloaded updates. Bot folders are preserved.",
+                "Full reset",
+                FullReset_Click);
+
+            Label updates = CreateUpdatesUnavailableLabel();
+            content.Controls.Add(updates, 0, 3);
+            content.SetColumnSpan(updates, 2);
+
+            page.Controls.Add(CreateThemedScrollHost(content));
+            return page;
+        }
+
+        private static Label CreateUpdatesUnavailableLabel()
+        {
+            Label label = CreateBodyLabel(BuildVariant.UpdatesUnavailableMessage);
+            label.AccessibleName = "Update status";
+            label.AutoEllipsis = false;
+            label.Dock = DockStyle.Fill;
+            label.Padding = new Padding(0, 12, 0, 0);
+            return label;
         }
 
         private TabPage CreateLogsTab()
@@ -468,6 +546,23 @@ namespace Grimoire.UI
             lblCurrentVersion.Text = "Installed version: " + UpdateService.CurrentVersion.ToString(3);
             lblCurrentVersion.TextAlign = ContentAlignment.MiddleLeft;
 
+            if (BuildVariant.IsNativeRuffle)
+            {
+                // No release list, version change, or restart-to-update in the
+                // Ruffle build: the installed version and the notice only.
+                content.RowStyles.Clear();
+                content.RowCount = 3;
+                content.RowStyles.Add(new RowStyle(SizeType.Absolute, 38F));
+                content.RowStyles.Add(new RowStyle(SizeType.Absolute, 44F));
+                content.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
+                Label updates = CreateUpdatesUnavailableLabel();
+                updates.Padding = new Padding(0, 6, 0, 0);
+                content.Controls.Add(lblCurrentVersion, 0, 0);
+                content.Controls.Add(updates, 0, 1);
+                page.Controls.Add(content);
+                return page;
+            }
+
             Label introduction = CreateBodyLabel(
                 "Choose a verified official GitHub release. Newer versions update Grimoire; older versions perform a downgrade while preserving writable settings, saved accounts, and GBot folders.");
             introduction.AutoEllipsis = false;
@@ -542,7 +637,10 @@ namespace Grimoire.UI
         private async void SettingsTabs_SelectedIndexChanged(object sender, EventArgs e)
         {
             TabControl tabs = sender as TabControl;
-            if (tabs != null && ReferenceEquals(tabs.SelectedTab, versionTab) && !versionsLoaded)
+            if (tabs != null
+                && !BuildVariant.IsNativeRuffle
+                && ReferenceEquals(tabs.SelectedTab, versionTab)
+                && !versionsLoaded)
                 await RefreshVersionsAsync();
         }
 

@@ -1,4 +1,5 @@
 using Grimoire.Clients;
+using Grimoire.Clients.NativeRuffle;
 using Grimoire.Tools;
 using Grimoire.Utils;
 using Newtonsoft.Json;
@@ -246,8 +247,16 @@ namespace Grimoire.UI
                     // Resource headroom remains useful even if this metric is unavailable.
                 }
 
+                // The Ruffle build has no Flash or WebView2-Ruffle engine to probe;
+                // it checks only the pinned native engine (present, SHA-256, no Mods).
+                bool nativeRuffleBuild = BuildVariant.IsNativeRuffle;
                 string gameEngineAvailabilityError = null;
-                if (preferences.GameEngine == GameEngineKind.Ruffle
+                string nativeEngineFailure = null;
+                if (nativeRuffleBuild)
+                {
+                    NativeRuffleEngineInstallation.TryVerify(AppPaths.ApplicationDirectory, out nativeEngineFailure);
+                }
+                else if (preferences.GameEngine == GameEngineKind.Ruffle
                     && RuffleEngineAvailability.TryGetFailure(out string engineFailure))
                 {
                     gameEngineAvailabilityError = engineFailure;
@@ -269,7 +278,9 @@ namespace Grimoire.UI
                         GameEngine = preferences.GameEngine.ToString(),
                         GameEngineAvailabilityError = gameEngineAvailabilityError,
                         RenderingProfile = preferences.RenderingProfile.ToString(),
-                        WorkingSetBytes = workingSetBytes
+                        WorkingSetBytes = workingSetBytes,
+                        NativeRuffleBuild = nativeRuffleBuild,
+                        NativeEngineVerified = nativeRuffleBuild && nativeEngineFailure == null
                     });
                 return CreateCompatibilityResponse(operation);
             }
@@ -337,9 +348,14 @@ namespace Grimoire.UI
                 quickBots = root.QuickBotNames,
                 quickBotsLoading = root.IsQuickBotIndexing,
                 version = root.AppVersion,
+                buildVariant = BuildVariantName,
                 accounts = root.HomeAccountSnapshots
             });
         }
+
+        // "flash" or "nativeRuffle". The page hides engine-switch and
+        // Flash-runtime text in the Ruffle build.
+        private static string BuildVariantName => BuildVariant.IsNativeRuffle ? "nativeRuffle" : "flash";
 
         private string CreateError(string message)
         {
@@ -355,6 +371,7 @@ namespace Grimoire.UI
                 quickBots = new object[0],
                 quickBotsLoading = false,
                 version = root.AppVersion,
+                buildVariant = BuildVariantName,
                 accounts = new object[0]
             });
         }

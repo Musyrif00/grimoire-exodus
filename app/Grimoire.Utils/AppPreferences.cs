@@ -107,6 +107,16 @@ namespace Grimoire.Utils
 
         public static void Save(AppPreferenceSnapshot preferences)
         {
+            Save(preferences, BuildVariant.IsNativeRuffle);
+        }
+
+        /// <summary>
+        /// The Ruffle build shares config.cfg with the Flash build but has no
+        /// engine selector or Flash rendering controls, so it leaves the stored
+        /// engine, rendering-profile, and render-quality values untouched.
+        /// </summary>
+        internal static void Save(AppPreferenceSnapshot preferences, bool preserveFlashEngineSettings)
+        {
             if (preferences == null)
                 throw new ArgumentNullException(nameof(preferences));
 
@@ -118,9 +128,12 @@ namespace Grimoire.Utils
             Config.Instance.Set(EnableMultiClientKey, preferences.EnableMultiClient.ToString());
             Config.Instance.Set(AllowUnlimitedClientsKey, preferences.AllowUnlimitedClients.ToString());
             Config.Instance.Set(UsePrereleaseUpdatesKey, preferences.UsePrereleaseUpdates.ToString());
-            Config.Instance.Set(GameEngineKey, preferences.GameEngine.ToString());
-            Config.Instance.Set(RenderingProfileKey, preferences.RenderingProfile.ToString());
-            Config.Instance.Set(RenderQualityKey, preferences.RenderQuality.ToString());
+            if (!preserveFlashEngineSettings)
+            {
+                Config.Instance.Set(GameEngineKey, preferences.GameEngine.ToString());
+                Config.Instance.Set(RenderingProfileKey, preferences.RenderingProfile.ToString());
+                Config.Instance.Set(RenderQualityKey, preferences.RenderQuality.ToString());
+            }
             Config.Instance.Set(UseActiveClientFrameRateKey, preferences.UseActiveClientFrameRate.ToString());
             Config.Instance.Set(
                 ActiveClientFramesPerSecondKey,

@@ -4,6 +4,7 @@ using Grimoire.Utils;
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Reflection;
 
 internal static class AppPreferencesSmoke
 {
@@ -31,6 +32,15 @@ internal static class AppPreferencesSmoke
             AssertEqual(false, defaults.UsePrereleaseUpdates, "Prerelease updates must remain opt-in.");
             AssertEqual(false, defaults.EnableMultiClient, "Multi-client mode must remain opt-in.");
             AssertEqual(GameEngineKind.FlashActiveX, defaults.GameEngine, "Flash.ocx must remain the default game engine.");
+
+            bool nativeRuffleBuild = IsNativeRuffleBuild();
+            VerifyEngineSettingsPreserved(true);
+            if (nativeRuffleBuild)
+            {
+                VerifyEngineSettingsPreserved(false);
+                Console.WriteLine("PASS: the Ruffle build saves preferences without touching the shared engine, rendering-profile, or render-quality values.");
+                return 0;
+            }
 
             AppPreferences.Save(new AppPreferenceSnapshot
             {
@@ -89,6 +99,71 @@ internal static class AppPreferencesSmoke
             if (Directory.Exists(directory))
                 Directory.Delete(directory, true);
         }
+    }
+
+    // BuildVariant.NativeRuffle is a compile-time constant in the client.
+    private static bool IsNativeRuffleBuild()
+    {
+        Type variant = typeof(AppPreferences).Assembly.GetType("Grimoire.BuildVariant", true);
+        FieldInfo marker = variant.GetField("NativeRuffle", BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
+        return marker != null && marker.IsLiteral && Equals(marker.GetRawConstantValue(), true);
+    }
+
+    // throughInternalOverload: the Save(snapshot, preserveFlashEngineSettings)
+    // path, which the Ruffle build's public Save uses. Otherwise the public Save
+    // of the build under test.
+    private static void VerifyEngineSettingsPreserved(bool throughInternalOverload)
+    {
+        string[] keys = { "settings.gameEngine", "settings.renderingProfile", "settings.renderQuality" };
+        string[][] storedValues =
+        {
+            new[] { "Ruffle", "Gpu", "Low" },
+            new string[] { null, null, null }
+        };
+        foreach (string[] stored in storedValues)
+        {
+            for (int index = 0; index < keys.Length; index++)
+            {
+                if (stored[index] == null)
+                    Config.Instance.Contents.Remove(keys[index]);
+                else
+                    Config.Instance.Set(keys[index], stored[index]);
+            }
+
+            AppPreferenceSnapshot snapshot = new AppPreferenceSnapshot
+            {
+                ConfirmOnClose = false,
+                MinimizeToTray = true,
+                GameEngine = GameEngineKind.FlashActiveX,
+                RenderingProfile = FlashRenderingProfile.Direct,
+                RenderQuality = FlashRenderQuality.High,
+                ActiveClientFramesPerSecond = 30,
+                InactiveClientFramesPerSecond = 10
+            };
+            if (throughInternalOverload)
+            {
+                MethodInfo save = typeof(AppPreferences).GetMethod(
+                    "Save",
+                    BindingFlags.Static | BindingFlags.NonPublic,
+                    null,
+                    new[] { typeof(AppPreferenceSnapshot), typeof(bool) },
+                    null);
+                if (save == null)
+                    throw new InvalidOperationException("The engine-preserving Save overload was not found.");
+                save.Invoke(null, new object[] { snapshot, true });
+            }
+            else
+            {
+                AppPreferences.Save(snapshot);
+            }
+
+            for (int index = 0; index < keys.Length; index++)
+            {
+                AssertEqual(stored[index], Config.Instance.Get(keys[index]), "The Ruffle build changed " + keys[index] + ".");
+            }
+            AssertEqual(false, AppPreferences.Load().ConfirmOnClose, "Other preferences must still be saved.");
+        }
+        Config.Instance.Contents.Clear();
     }
 
     private static void AssertEqual<T>(T expected, T actual, string message)
