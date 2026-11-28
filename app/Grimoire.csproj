@@ -398,6 +398,7 @@
     <Compile Include="Grimoire.Networking\IXtMessageHandler.cs" />
     <Compile Include="Grimoire.Networking\JsonMessage.cs" />
     <Compile Include="Grimoire.Networking\Message.cs" />
+    <Compile Include="Grimoire.Networking\PingDiagnostics.cs" />
     <Compile Include="Grimoire.Networking\Proxy.cs" />
     <Compile Include="Grimoire.Networking\XmlMessage.cs" />
     <Compile Include="Grimoire.Networking\XtMessage.cs" />

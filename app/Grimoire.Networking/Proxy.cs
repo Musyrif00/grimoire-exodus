@@ -59,6 +59,18 @@ namespace Grimoire.Networking
 
         public bool firstJoin { get; set; } = true;
 
+        internal PingDiagnostics Diagnostics { get; }
+
+        // The SWF's own latency timer re-arms only on inventory load and pairs
+        // any "hi" reply with a stale start time, so the host owns the probe:
+        // one "hi" per interval, timed here, and unrequested replies ignored.
+        private const string LatencyProbePacket = "%xt%zm%hi%1%";
+        private static readonly long LatencyProbeIntervalTicks = Stopwatch.Frequency * 10;
+        private static readonly long LatencyProbeFirstDelayTicks = Stopwatch.Frequency * 3;
+        private long latencyProbeStartedAt;
+        private long nextLatencyProbeAt;
+        private bool wasLoggedInForProbe;
+
         public static Proxy Instance
         {
             get
@@ -93,6 +105,7 @@ namespace Grimoire.Networking
         private Proxy(ClientSession ownerSession, CancellationToken sessionToken)
         {
             this.ownerSession = ownerSession;
+            Diagnostics = ownerSession == null ? null : new PingDiagnostics(ownerSession);
             lifetimeCancellation = AppClosingToken == null
                 ? CancellationTokenSource.CreateLinkedTokenSource(sessionToken)
                 : CancellationTokenSource.CreateLinkedTokenSource(AppClosingToken.Token, sessionToken);
@@ -372,7 +385,9 @@ namespace Grimoire.Networking
                 while (!lifetimeCancellation.IsCancellationRequested)
                 {
                     IBotEngine botEngine = ownerSession?.BotEngine ?? Bot.Instance;
-                    if (Player.IsLoggedIn)
+                    bool loggedIn = Player.IsLoggedIn;
+                    UpdateLatencyProbe(loggedIn);
+                    if (loggedIn)
                     {
                         if (botEngine != null
                             && botEngine.IsRunning
@@ -385,12 +400,60 @@ namespace Grimoire.Networking
                     }
                     else
                         UpdatePingDisplay(null);
-                    await Task.Delay(Player.IsLoggedIn ? 250 : 1000, lifetimeCancellation.Token);
+                    await Task.Delay(loggedIn ? 250 : 1000, lifetimeCancellation.Token);
                 }
             }
             catch (OperationCanceledException) when (lifetimeCancellation.IsCancellationRequested)
             {
             }
+        }
+
+        private void UpdateLatencyProbe(bool loggedIn)
+        {
+            long now = Stopwatch.GetTimestamp();
+            if (!loggedIn)
+            {
+                wasLoggedInForProbe = false;
+                Interlocked.Exchange(ref latencyProbeStartedAt, 0);
+                return;
+            }
+
+            if (!wasLoggedInForProbe)
+            {
+                // Let the login burst settle before the first sample.
+                wasLoggedInForProbe = true;
+                nextLatencyProbeAt = now + LatencyProbeFirstDelayTicks;
+                return;
+            }
+
+            if (now < nextLatencyProbeAt)
+                return;
+            nextLatencyProbeAt = now + LatencyProbeIntervalTicks;
+            if (Player.IsAfk)
+                return;
+
+            // A probe still pending after a full interval is treated as lost.
+            // The start is recorded before the send, so the sample includes any
+            // wait for the shared UI thread in both directions.
+            Interlocked.Exchange(ref latencyProbeStartedAt, now);
+            try
+            {
+                World.SendPacket(LatencyProbePacket);
+            }
+            catch (Exception ex)
+            {
+                Interlocked.Exchange(ref latencyProbeStartedAt, 0);
+                Debug.WriteLine($"Latency probe could not be sent: {ex.Message}");
+            }
+        }
+
+        private int? TakeLatencyProbeSample()
+        {
+            long started = Interlocked.Exchange(ref latencyProbeStartedAt, 0);
+            if (started == 0)
+                return null;
+            long elapsed = Stopwatch.GetTimestamp() - started;
+            return (int)Math.Min(int.MaxValue, elapsed * 1000 / Stopwatch.Frequency);
         }
 
         public void LogPackets(string text, string text2)
@@ -429,8 +492,14 @@ namespace Grimoire.Networking
                     PublishExtensionResponse(text2);
                     break;
                 case "ping":
-                    if (int.TryParse(text2, out int latency))
+                    // The SWF's value is unreliable (see LatencyProbePacket); this
+                    // callback is used only as the reply signal for the host probe.
+                    int? latency = TakeLatencyProbeSample();
+                    if (latency.HasValue)
+                    {
                         UpdatePingDisplay(latency);
+                        Diagnostics?.OnGamePing(latency.Value);
+                    }
                     break;
                 case "chatCommand":
                     ChatCommand.ExecuteCommand(text2);

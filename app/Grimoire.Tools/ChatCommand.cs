@@ -3,6 +3,7 @@ using Grimoire.Clients;
 using Grimoire.Botting.Commands.Combat;
 using Grimoire.Game;
 using Grimoire.Game.Data;
+using Grimoire.Networking;
 using Grimoire.UI;
 using System;
 using System.Linq;
@@ -34,6 +35,7 @@ namespace Grimoire.Tools
                 { "FPS"              , "/fps NUMBER|Sets the game's FPS with the NUMBER. Using this without the NUMBER will instead open/close the FPS box."},
                 //{ "PickAll"          , "/pickall|Picks up all of the item drops on the drop menu, including the ones that already got rejected."},
                 //{ "RejectAll"        , "/rejectall|Rejects all of the item drops on the drop menu."},
+                { "PingDiag"         , "/pingdiag|Toggles the ping breakdown (network vs. Flash/UI delay) in the Debug log."},
                 { "Relogin"          , "/relogin|Relogs your character on the same server."},
                 { "Mute"             , "/mute|Mutes or unmutes your character (depends on the condition)."}
         };
@@ -112,6 +114,12 @@ namespace Grimoire.Tools
                     break;
                 case "rejectdrop":
                     Flash.Call("RejectDrop", parameter);
+                    break;
+                case "pingdiag":
+                    bool diagnosticsOn = PingDiagnostics.Toggle();
+                    World.SendClientPacket(diagnosticsOn
+                        ? "%xt%server%-1%Ping diagnostics on. A breakdown is written to the Debug log with each ping (about every 10 seconds).%"
+                        : "%xt%server%-1%Ping diagnostics off.%");
                     break;
                 case "relogin":
                     Relogin();

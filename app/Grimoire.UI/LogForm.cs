@@ -1,6 +1,7 @@
 using DarkUI.Controls;
 using DarkUI.Forms;
 using Grimoire.Botting;
+using Grimoire.Networking;
 using Grimoire.Utils;
 using System;
 using System.ComponentModel;
@@ -107,6 +108,33 @@ namespace Grimoire.UI
             chatBuffer = new BoundedTextBuffer(txtLogChat, 500000);
             botBuffer = new BoundedTextBuffer(txtLogBot, 1000000);
             logRec = new DebugLogger(this);
+            AddPingBreakdownToggle();
+        }
+
+        // Chat commands cannot reach the host until the SWF registers its chat
+        // hook, so the ping breakdown also has a toggle here, beside its output.
+        private void AddPingBreakdownToggle()
+        {
+            DarkCheckBox toggle = new DarkCheckBox
+            {
+                Dock = DockStyle.Top,
+                Height = 22,
+                Text = "Ping breakdown (network vs. Flash/UI delay, one line per ping)",
+                Checked = PingDiagnostics.Enabled
+            };
+            toggle.CheckedChanged += delegate { PingDiagnostics.SetEnabled(toggle.Checked); };
+            PingDiagnostics.EnabledChanged += value =>
+            {
+                if (toggle.IsDisposed || !toggle.IsHandleCreated)
+                    return;
+                toggle.BeginInvoke((Action)delegate
+                {
+                    if (!toggle.IsDisposed && toggle.Checked != value)
+                        toggle.Checked = value;
+                });
+            };
+            // Added after the Fill-docked text box so it is docked first, at the top.
+            tabLogDebug.Controls.Add(toggle);
         }
 
         private void LogForm_Load(object sender, EventArgs e)

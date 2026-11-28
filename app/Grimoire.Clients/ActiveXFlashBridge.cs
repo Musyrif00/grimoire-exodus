@@ -3,6 +3,7 @@ using Grimoire.Networking;
 using Grimoire.Tools;
 using Newtonsoft.Json;
 using System;
+using System.Diagnostics;
 using System.Linq;
 using System.Security;
 using System.Text;
@@ -73,6 +74,7 @@ namespace Grimoire.Clients
         {
             AxShockwaveFlash callbackControl = sender as AxShockwaveFlash ?? control;
             IDisposable scope = session == null ? null : ClientSessionContext.Push(session);
+            long started = PingDiagnostics.Enabled ? Stopwatch.GetTimestamp() : 0;
             try
             {
                 XElement request = XElement.Parse(e.request);
@@ -105,6 +107,9 @@ namespace Grimoire.Clients
             }
             finally
             {
+                // Flash is blocked for the whole synchronous callback.
+                if (started != 0)
+                    session?.PacketDispatcher?.Diagnostics?.RecordBridgeCall(Stopwatch.GetTimestamp() - started);
                 scope?.Dispose();
             }
         }
